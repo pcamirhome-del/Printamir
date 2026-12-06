@@ -1,0 +1,735 @@
+import mammoth from 'mammoth';
+import { PDFDocument } from 'pdf-lib';
+import * as XLSX from 'xlsx';
+import {
+  PAPER_DIMENSIONS,
+  PrintSettings,
+  SupportedFileType,
+  UploadedFileItem,
+} from '../types/print';
+
+export function detectFileType(file: File): SupportedFileType {
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.pdf') || file.type === 'application/pdf') {
+    return 'pdf';
+  }
+  if (
+    name.endsWith('.docx') ||
+    name.endsWith('.doc') ||
+    file.type.includes('wordprocessingml')
+  ) {
+    return 'word';
+  }
+  if (
+    name.endsWith('.xlsx') ||
+    name.endsWith('.xls') ||
+    name.endsWith('.csv') ||
+    file.type.includes('spreadsheet') ||
+    file.type === 'text/csv'
+  ) {
+    return 'excel';
+  }
+  return 'image';
+}
+
+export async function inspectExcelSheets(file: File): Promise<string[]> {
+  try {
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: 'array' });
+    return wb.SheetNames.length > 0 ? wb.SheetNames : ['Sheet1'];
+  } catch {
+    return ['Sheet1'];
+  }
+}
+
+function hasArabicChars(text: string): boolean {
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(text);
+}
+
+async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      async (blob) => {
+        if (!blob) {
+          reject(new Error('Canvas serialization failed'));
+          return;
+        }
+        const buf = await blob.arrayBuffer();
+        resolve(new Uint8Array(buf));
+      },
+      'image/png',
+      1.0
+    );
+  });
+}
+
+async function convertImageToPdfPage(
+  doc: PDFDocument,
+  file: File,
+  settings: PrintSettings
+): Promise<void> {
+  const bitmapUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = (err) => reject(err);
+      el.src = bitmapUrl;
+    });
+
+    const paper = PAPER_DIMENSIONS[settings.paperSize];
+    const isLandscape =
+      settings.orientation === 'landscape' ||
+      (settings.orientation === 'auto' && img.naturalWidth > img.naturalHeight);
+
+    const pageW = isLandscape ? paper.heightPt : paper.widthPt;
+    const pageH = isLandscape ? paper.widthPt : paper.heightPt;
+
+    // Render image through canvas to normalize WebP/PNG/JPEG and apply high quality
+    const scaleFactor = settings.quality === 'draft' ? 1.5 : settings.quality === 'standard' ? 2.2 : 3.0;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(pageW * scaleFactor);
+    canvas.height = Math.round(pageH * scaleFactor);
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const imgW = img.naturalWidth || 800;
+    const imgH = img.naturalHeight || 600;
+
+    let drawX = 0;
+    let drawY = 0;
+    let drawW = canvas.width;
+    let drawH = canvas.height;
+
+    if (settings.imageScaleMode === 'fit') {
+      const margin = 20 * scaleFactor;
+      const availW = canvas.width - margin * 2;
+      const availH = canvas.height - margin * 2;
+      const ratio = Math.min(availW / imgW, availH / imgH);
+      drawW = imgW * ratio;
+      drawH = imgH * ratio;
+      drawX = (canvas.width - drawW) / 2;
+      drawY = (canvas.height - drawH) / 2;
+    } else if (settings.imageScaleMode === 'fill') {
+      const ratio = Math.max(canvas.width / imgW, canvas.height / imgH);
+      drawW = imgW * ratio;
+      drawH = imgH * ratio;
+      drawX = (canvas.width - drawW) / 2;
+      drawY = (canvas.height - drawH) / 2;
+    } else {
+      // Original size (96 DPI -> 72 pt conversion * scaleFactor)
+      const ptW = imgW * 0.75 * scaleFactor;
+      const ptH = imgH * 0.75 * scaleFactor;
+      const clampRatio = Math.min(1, (canvas.width * 0.94) / ptW, (canvas.height * 0.94) / ptH);
+      drawW = ptW * clampRatio;
+      drawH = ptH * clampRatio;
+      drawX = (canvas.width - drawW) / 2;
+      drawY = (canvas.height - drawH) / 2;
+    }
+
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
+
+    const pngBytes = await canvasToPngBytes(canvas);
+    const embeddedPng = await doc.embedPng(pngBytes);
+    const page = doc.addPage([pageW, pageH]);
+    page.drawImage(embeddedPng, {
+      x: 0,
+      y: 0,
+      width: pageW,
+      height: pageH,
+    });
+  } finally {
+    URL.revokeObjectURL(bitmapUrl);
+  }
+}
+
+interface ParsedBlock {
+  type: 'h1' | 'h2' | 'p' | 'li' | 'table-row';
+  text: string;
+  cells?: string[];
+  rtl: boolean;
+}
+
+function parseHtmlToBlocks(html: string): ParsedBlock[] {
+  const parser = new DOMParser();
+  const dom = parser.parseFromString(html, 'text/html');
+  const blocks: ParsedBlock[] = [];
+
+  const walk = (node: Element) => {
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'h1' || tag === 'h2' || tag === 'h3') {
+      const text = (node.textContent || '').trim();
+      if (text) {
+        blocks.push({
+          type: tag === 'h1' ? 'h1' : 'h2',
+          text,
+          rtl: hasArabicChars(text),
+        });
+      }
+      return;
+    }
+    if (tag === 'tr') {
+      const cells = Array.from(node.querySelectorAll('th, td')).map((c) =>
+        (c.textContent || '').trim()
+      );
+      if (cells.some(Boolean)) {
+        const joined = cells.join(' ');
+        blocks.push({
+          type: 'table-row',
+          text: joined,
+          cells,
+          rtl: hasArabicChars(joined),
+        });
+      }
+      return;
+    }
+    if (tag === 'li') {
+      const text = (node.textContent || '').trim();
+      if (text) {
+        blocks.push({
+          type: 'li',
+          text: `• ${text}`,
+          rtl: hasArabicChars(text),
+        });
+      }
+      return;
+    }
+    if (tag === 'p') {
+      const text = (node.textContent || '').trim();
+      if (text) {
+        blocks.push({
+          type: 'p',
+          text,
+          rtl: hasArabicChars(text),
+        });
+      }
+      return;
+    }
+    Array.from(node.children).forEach(walk);
+  };
+
+  Array.from(dom.body.children).forEach(walk);
+
+  if (blocks.length === 0) {
+    const raw = (dom.body.textContent || '').trim();
+    raw.split(/\n+/).forEach((line) => {
+      const trimmed = line.trim();
+      if (trimmed) {
+        blocks.push({
+          type: 'p',
+          text: trimmed,
+          rtl: hasArabicChars(trimmed),
+        });
+      }
+    });
+  }
+  return blocks;
+}
+
+function wrapTextLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const words = text.split(/\s+/);
+  const lines: string[] = [];
+  let currentLine = '';
+
+  for (const word of words) {
+    const testLine = currentLine ? `${currentLine} ${word}` : word;
+    const metrics = ctx.measureText(testLine);
+    if (metrics.width > maxWidth && currentLine) {
+      lines.push(currentLine);
+      currentLine = word;
+    } else {
+      currentLine = testLine;
+    }
+  }
+  if (currentLine) {
+    lines.push(currentLine);
+  }
+  return lines.length > 0 ? lines : [''];
+}
+
+async function convertWordToPdfPages(
+  doc: PDFDocument,
+  file: File,
+  settings: PrintSettings
+): Promise<void> {
+  const arrayBuffer = await file.arrayBuffer();
+  const result = await mammoth.convertToHtml({ arrayBuffer });
+  const blocks = parseHtmlToBlocks(result.value);
+
+  if (blocks.length === 0) {
+    blocks.push({
+      type: 'p',
+      text: file.name,
+      rtl: hasArabicChars(file.name),
+    });
+  }
+
+  const paper = PAPER_DIMENSIONS[settings.paperSize];
+  const isLandscape = settings.orientation === 'landscape';
+  const pageW = isLandscape ? paper.heightPt : paper.widthPt;
+  const pageH = isLandscape ? paper.widthPt : paper.heightPt;
+
+  const scale = 2.4;
+  const canvasW = Math.round(pageW * scale);
+  const canvasH = Math.round(pageH * scale);
+  const marginX = Math.round(44 * scale);
+  const marginY = Math.round(48 * scale);
+  const contentW = canvasW - marginX * 2;
+
+  const createBlankCanvas = (pageNum: number) => {
+    const c = document.createElement('canvas');
+    c.width = canvasW;
+    c.height = canvasH;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    // Subtle header & footer
+    ctx.fillStyle = '#64748b';
+    ctx.font = `400 ${Math.round(9 * scale)}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.direction = 'ltr';
+    ctx.fillText(file.name, marginX, Math.round(26 * scale));
+
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(marginX, Math.round(34 * scale));
+    ctx.lineTo(canvasW - marginX, Math.round(34 * scale));
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.fillText(`— ${pageNum} —`, canvasW / 2, canvasH - Math.round(20 * scale));
+    return { canvas: c, ctx };
+  };
+
+  let pageNumber = 1;
+  let current = createBlankCanvas(pageNumber);
+  let cursorY = marginY + Math.round(12 * scale);
+
+  const flushPage = async () => {
+    const pngBytes = await canvasToPngBytes(current.canvas);
+    const embedded = await doc.embedPng(pngBytes);
+    const p = doc.addPage([pageW, pageH]);
+    p.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
+  };
+
+  for (const block of blocks) {
+    const { ctx } = current;
+    if (block.type === 'table-row' && block.cells && block.cells.length > 0) {
+      const rowH = Math.round(24 * scale);
+      if (cursorY + rowH > canvasH - marginY) {
+        await flushPage();
+        pageNumber++;
+        current = createBlankCanvas(pageNumber);
+        cursorY = marginY + Math.round(12 * scale);
+      }
+      const cCtx = current.ctx;
+      const cellCount = block.cells.length;
+      const cellW = contentW / cellCount;
+      cCtx.font = `400 ${Math.round(10.5 * scale)}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+      block.cells.forEach((cellText, idx) => {
+        const colIdx = block.rtl ? cellCount - 1 - idx : idx;
+        const cellX = marginX + colIdx * cellW;
+        cCtx.strokeStyle = '#cbd5e1';
+        cCtx.lineWidth = 1.5;
+        cCtx.strokeRect(cellX, cursorY, cellW, rowH);
+        cCtx.fillStyle = '#0f172a';
+        cCtx.direction = block.rtl ? 'rtl' : 'ltr';
+        cCtx.textAlign = block.rtl ? 'right' : 'left';
+        const textX = block.rtl ? cellX + cellW - 8 * scale : cellX + 8 * scale;
+        cCtx.fillText(
+          cellText.slice(0, 42),
+          textX,
+          cursorY + Math.round(16 * scale),
+          cellW - 16 * scale
+        );
+      });
+      cursorY += rowH;
+      continue;
+    }
+
+    const fontSize =
+      block.type === 'h1'
+        ? Math.round(18 * scale)
+        : block.type === 'h2'
+        ? Math.round(14.5 * scale)
+        : Math.round(11.5 * scale);
+    const fontWeight = block.type === 'h1' || block.type === 'h2' ? '700' : '400';
+    const lineHeight = Math.round(fontSize * 1.55);
+
+    ctx.font = `${fontWeight} ${fontSize}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+    const lines = wrapTextLines(ctx, block.text, contentW);
+
+    for (const line of lines) {
+      if (cursorY + lineHeight > canvasH - marginY) {
+        await flushPage();
+        pageNumber++;
+        current = createBlankCanvas(pageNumber);
+        cursorY = marginY + Math.round(12 * scale);
+      }
+      const activeCtx = current.ctx;
+      activeCtx.font = `${fontWeight} ${fontSize}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+      activeCtx.fillStyle = block.type === 'h1' || block.type === 'h2' ? '#0f172a' : '#1e293b';
+      activeCtx.direction = block.rtl ? 'rtl' : 'ltr';
+      activeCtx.textAlign = block.rtl ? 'right' : 'left';
+      const xPos = block.rtl ? canvasW - marginX : marginX;
+      activeCtx.fillText(line, xPos, cursorY);
+      cursorY += lineHeight;
+    }
+
+    cursorY += Math.round(8 * scale);
+  }
+
+  await flushPage();
+}
+
+async function convertExcelToPdfPages(
+  doc: PDFDocument,
+  item: UploadedFileItem,
+  settings: PrintSettings
+): Promise<void> {
+  const arrayBuffer = await item.file.arrayBuffer();
+  const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+  const targetSheetName =
+    item.selectedExcelSheet && workbook.SheetNames.includes(item.selectedExcelSheet)
+      ? item.selectedExcelSheet
+      : settings.excelSheetName && workbook.SheetNames.includes(settings.excelSheetName)
+      ? settings.excelSheetName
+      : workbook.SheetNames[0];
+
+  const worksheet = workbook.Sheets[targetSheetName];
+  const rawRows = XLSX.utils.sheet_to_json<unknown[]>(worksheet, {
+    header: 1,
+    defval: '',
+    blankrows: false,
+  });
+
+  const rows: string[][] = rawRows.map((r) =>
+    (Array.isArray(r) ? r : []).map((cell) => (cell === null || cell === undefined ? '' : String(cell).trim()))
+  );
+
+  // Trim trailing empty columns
+  let maxCols = 1;
+  rows.forEach((r) => {
+    for (let i = r.length - 1; i >= 0; i--) {
+      if (r[i] !== '') {
+        maxCols = Math.max(maxCols, i + 1);
+        break;
+      }
+    }
+  });
+
+  const normalizedRows =
+    rows.length > 0
+      ? rows.map((r) => {
+          const slice = r.slice(0, maxCols);
+          while (slice.length < maxCols) slice.push('');
+          return slice;
+        })
+      : [['Empty Sheet']];
+
+  const isSheetRtl = normalizedRows
+    .slice(0, 10)
+    .some((r) => r.some((cell) => hasArabicChars(cell)));
+
+  const paper = PAPER_DIMENSIONS[settings.paperSize];
+  const isLandscape =
+    settings.orientation === 'landscape' ||
+    (settings.orientation === 'auto' && maxCols > 5);
+  const pageW = isLandscape ? paper.heightPt : paper.widthPt;
+  const pageH = isLandscape ? paper.widthPt : paper.heightPt;
+
+  const scale = 2.4;
+  const canvasW = Math.round(pageW * scale);
+  const canvasH = Math.round(pageH * scale);
+  const marginX = Math.round(32 * scale);
+  const marginY = Math.round(42 * scale);
+  const availTableW = canvasW - marginX * 2;
+
+  // Compute proportional column widths based on character length
+  const colWeights = new Array(maxCols).fill(6);
+  normalizedRows.slice(0, 60).forEach((r) => {
+    r.forEach((val, cIdx) => {
+      colWeights[cIdx] = Math.max(colWeights[cIdx], Math.min(36, val.length + 3));
+    });
+  });
+  const totalWeight = colWeights.reduce((a, b) => a + b, 0) || 1;
+  const colWidths = colWeights.map((w) => (w / totalWeight) * availTableW);
+
+  const rowH = Math.round((settings.excelFitColumns && maxCols > 8 ? 20 : 25) * scale);
+  const fontSize = Math.round(
+    (settings.excelFitColumns && maxCols > 8 ? Math.max(7.5, 11 - maxCols * 0.25) : 10.5) * scale
+  );
+
+  const headerRow = normalizedRows[0];
+  const dataRows = normalizedRows.slice(1);
+  const usableH = canvasH - marginY * 2 - Math.round(28 * scale);
+  const rowsPerPage = Math.max(1, Math.floor(usableH / rowH) - 1);
+
+  const totalChunks = Math.max(1, Math.ceil(dataRows.length / rowsPerPage));
+
+  for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+    const chunkRows = dataRows.slice(chunkIdx * rowsPerPage, (chunkIdx + 1) * rowsPerPage);
+    const pageRows = [headerRow, ...chunkRows];
+
+    const canvas = document.createElement('canvas');
+    canvas.width = canvasW;
+    canvas.height = canvasH;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    // Sheet title bar
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `700 ${Math.round(12 * scale)}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+    ctx.direction = isSheetRtl ? 'rtl' : 'ltr';
+    ctx.textAlign = isSheetRtl ? 'right' : 'left';
+    const titleX = isSheetRtl ? canvasW - marginX : marginX;
+    ctx.fillText(
+      `${item.name} — [${targetSheetName}]`,
+      titleX,
+      marginY - Math.round(10 * scale)
+    );
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = `400 ${Math.round(9.5 * scale)}px "IBM Plex Mono", monospace`;
+    ctx.textAlign = isSheetRtl ? 'left' : 'right';
+    const pageNumX = isSheetRtl ? marginX : canvasW - marginX;
+    ctx.fillText(
+      `Page ${chunkIdx + 1}/${totalChunks}`,
+      pageNumX,
+      marginY - Math.round(10 * scale)
+    );
+
+    let y = marginY + Math.round(6 * scale);
+
+    pageRows.forEach((rowCells, rIdx) => {
+      const isHeader = rIdx === 0;
+      ctx.fillStyle = isHeader
+        ? '#0f172a'
+        : rIdx % 2 === 0
+        ? '#f8fafc'
+        : '#ffffff';
+      ctx.fillRect(marginX, y, availTableW, rowH);
+
+      let xCursor = isSheetRtl ? canvasW - marginX : marginX;
+
+      rowCells.forEach((cellVal, cIdx) => {
+        const w = colWidths[cIdx];
+        const cellLeft = isSheetRtl ? xCursor - w : xCursor;
+
+        ctx.strokeStyle = isHeader ? '#334155' : '#cbd5e1';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(cellLeft, y, w, rowH);
+
+        ctx.fillStyle = isHeader ? '#ffffff' : '#0f172a';
+        ctx.font = `${isHeader ? '700' : '400'} ${fontSize}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+        const cellRtl = hasArabicChars(cellVal) || isSheetRtl;
+        ctx.direction = cellRtl ? 'rtl' : 'ltr';
+        ctx.textAlign = cellRtl ? 'right' : 'left';
+
+        const pad = Math.round(6 * scale);
+        const textX = cellRtl ? cellLeft + w - pad : cellLeft + pad;
+        const textY = y + Math.round(rowH * 0.66);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(cellLeft + 2, y + 2, Math.max(1, w - 4), rowH - 4);
+        ctx.clip();
+        ctx.fillText(cellVal, textX, textY);
+        ctx.restore();
+
+        xCursor = isSheetRtl ? xCursor - w : xCursor + w;
+      });
+
+      y += rowH;
+    });
+
+    const pngBytes = await canvasToPngBytes(canvas);
+    const embedded = await doc.embedPng(pngBytes);
+    const p = doc.addPage([pageW, pageH]);
+    p.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
+  }
+}
+
+/**
+ * Generates a realistic 4-page bilingual (Arabic + English) sample PDF file
+ * so users can immediately test N-Up, RTL/LTR Booklet saddle-stitching, and 2x2 Poster tiling.
+ */
+export async function createSample4PagePdfFile(): Promise<File> {
+  const doc = await PDFDocument.create();
+  const pageW = 595.28; // A4 width
+  const pageH = 841.89; // A4 height
+  const scale = 2.0;
+
+  const pagesInfo = [
+    {
+      num: 1,
+      titleAr: 'الصفحة الأولى — الغلاف الرئيسي (Page 1)',
+      subAr: 'نموذج اختبار حقيقي لمحرك الطباعة وفرض الصفحات Print Amir',
+      titleEn: 'Front Cover — Saddle-Stitch & N-Up Calibration Sheet',
+      color: '#10b981',
+      notes: [
+        '• في وضع الكتيب العربي (RTL Booklet): تطبع الصفحة 1 على يمين الوجه الأمامي بجانب الصفحة 4.',
+        '• في وضع الكتيب الإنجليزي (LTR Booklet): تطبع الصفحة 1 علىيمين الوجه الأمامي والصفحة 4 على اليسار.',
+        '• في وضع البوستر (2×2 Poster): يتم تقسيم هذه الصفحة رياضياً على 4 ورقات كاملة مع علامات القص.',
+      ],
+    },
+    {
+      num: 2,
+      titleAr: 'الصفحة الثانية — المحتوى الداخلي الأيمن/الأيسر (Page 2)',
+      subAr: 'دعم كامل لملفات PDF والصور وملفات Word (.docx) وملفات Excel (.xlsx)',
+      titleEn: 'Inside Spread A — Technical Specifications & Matrix',
+      color: '#06b6d4',
+      notes: [
+        '• طابعة Kyocera TASKalfa 5052ci (IP: 192.168.1.201 — KM292BD5) ألوان ليزر.',
+        '• طابعة Kyocera TASKalfa 5002i (IP: 192.168.1.200 — KM898FF0) أبيض وأسود.',
+        '• معادلة التحويل الحقيقي للأبيض والأسود: Y = 0.299R + 0.587G + 0.114B.',
+      ],
+    },
+    {
+      num: 3,
+      titleAr: 'الصفحة الثالثة — الجداول والرسوم الهندسية (Page 3)',
+      subAr: 'اختبار دقة الطباعة (100 DPI مسودة / 180 DPI قياسية / 300 DPI احترافية)',
+      titleEn: 'Inside Spread B — High-Resolution Vector & Raster Grid',
+      color: '#3b82f6',
+      notes: [
+        '• يدعم الطباعة على الوجهين تلقائياً (Long-Edge / Short-Edge) أو يدوياً (خطوتين).',
+        '• يدعم تجميع النسخ (Collate ON: 1,2,3, 1,2,3) أو بدون تجميع (1,1, 2,2, 3,3).',
+        '• جميع السجلات تحفظ تلقائياً في قاعدة بيانات IndexedDB المحلية.',
+      ],
+    },
+    {
+      num: 4,
+      titleAr: 'الصفحة الرابعة — الغلاف الخلفي للكتيب (Page 4)',
+      subAr: 'جاهز للطباعة الفورية عبر AirPrint و Mopria و Windows Spooler و TCP 9100',
+      titleEn: 'Back Cover — Final Calibration & Alignment Target',
+      color: '#8b5cf6',
+      notes: [
+        '• تأكد من ظهور خط الطي المتقطع في منتصف الورقة عند اختيار وضع الكتيب (Booklet).',
+        '• يمكنك تكبير المعاينة (Zoom) للتأكد من الهوامش وعلامات القص بدقة 100%.',
+        '• Print Amir — Designed & Engineered by Amir Lamay.',
+      ],
+    },
+  ];
+
+  for (const info of pagesInfo) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(pageW * scale);
+    canvas.height = Math.round(pageH * scale);
+    const ctx = canvas.getContext('2d')!;
+
+    // White sheet background
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Outer calibration border
+    ctx.strokeStyle = info.color;
+    ctx.lineWidth = 6 * scale;
+    ctx.strokeRect(28 * scale, 28 * scale, canvas.width - 56 * scale, canvas.height - 56 * scale);
+
+    // Top banner
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(44 * scale, 44 * scale, canvas.width - 88 * scale, 96 * scale);
+
+    ctx.fillStyle = info.color;
+    ctx.font = `700 ${Math.round(21 * scale)}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillText(info.titleAr, canvas.width - 64 * scale, 84 * scale);
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = `400 ${Math.round(13 * scale)}px "Cairo", "Plus Jakarta Sans", sans-serif`;
+    ctx.fillText(info.subAr, canvas.width - 64 * scale, 118 * scale);
+
+    // Large center page number badge for crystal-clear N-up / Booklet / Poster verification
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(canvas.width / 2, 340 * scale, 120 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 5 * scale;
+    ctx.strokeStyle = info.color;
+    ctx.stroke();
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `700 ${Math.round(115 * scale)}px "IBM Plex Mono", monospace`;
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(info.num), canvas.width / 2, 345 * scale);
+    ctx.textBaseline = 'alphabetic';
+
+    // English subtitle below circle
+    ctx.fillStyle = '#334155';
+    ctx.font = `700 ${Math.round(15 * scale)}px "Plus Jakarta Sans", sans-serif`;
+    ctx.fillText(info.titleEn, canvas.width / 2, 505 * scale);
+
+    // Bullet points box
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillRect(56 * scale, 540 * scale, canvas.width - 112 * scale, 190 * scale);
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2 * scale;
+    ctx.strokeRect(56 * scale, 540 * scale, canvas.width - 112 * scale, 190 * scale);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `600 ${Math.round(13.5 * scale)}px "Cairo", sans-serif`;
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    info.notes.forEach((line, idx) => {
+      ctx.fillText(line, canvas.width - 76 * scale, (585 + idx * 48) * scale);
+    });
+
+    // Bottom corner calibration targets
+    ctx.fillStyle = '#64748b';
+    ctx.font = `600 ${Math.round(11 * scale)}px "IBM Plex Mono", monospace`;
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'left';
+    ctx.fillText(`PRINT AMIR CALIBRATION // PAGE ${info.num} OF 4`, 56 * scale, canvas.height - 52 * scale);
+    ctx.textAlign = 'right';
+    ctx.fillText(`ISO A4 (210 × 297 mm)`, canvas.width - 56 * scale, canvas.height - 52 * scale);
+
+    const pngBytes = await canvasToPngBytes(canvas);
+    const embedded = await doc.embedPng(pngBytes);
+    const page = doc.addPage([pageW, pageH]);
+    page.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
+  }
+
+  const pdfBytes = await doc.save();
+  return new File([new Uint8Array(pdfBytes)], 'Print-Amir-Calibration-4Pages.pdf', {
+    type: 'application/pdf',
+  });
+}
+
+/**
+ * Merges all uploaded files (PDF, Images, Word .docx, Excel .xlsx/.csv) into a unified source PDFDocument.
+ */
+export async function buildUnifiedSourcePdf(
+  items: UploadedFileItem[],
+  settings: PrintSettings
+): Promise<Uint8Array> {
+  const mergedPdf = await PDFDocument.create();
+
+  for (const item of items) {
+    if (item.fileType === 'pdf') {
+      const buffer = await item.file.arrayBuffer();
+      const srcDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+      const indices = srcDoc.getPageIndices();
+      const copiedPages = await mergedPdf.copyPages(srcDoc, indices);
+      copiedPages.forEach((p) => mergedPdf.addPage(p));
+    } else if (item.fileType === 'image') {
+      await convertImageToPdfPage(mergedPdf, item.file, settings);
+    } else if (item.fileType === 'word') {
+      await convertWordToPdfPages(mergedPdf, item.file, settings);
+    } else if (item.fileType === 'excel') {
+      await convertExcelToPdfPages(mergedPdf, item, settings);
+    }
+  }
+
+  return mergedPdf.save();
+}

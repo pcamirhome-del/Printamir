@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0b1120"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" stroke="#10b981" stroke-opacity="0.35" stroke-width="6"/>
+  <!-- Top Paper -->
+  <path d="M144 96C144 82.7452 154.745 72 168 72H344C357.255 72 368 82.7452 368 96V184H144V96Z" fill="#1e293b" stroke="#06b6d4" stroke-width="14" stroke-linejoin="round"/>
+  <!-- Main Printer Body -->
+  <rect x="88" y="184" width="336" height="168" rx="36" fill="#0f172a" stroke="#10b981" stroke-width="16"/>
+  <!-- Printer Status LED & Accent Bar -->
+  <circle cx="144" cy="236" r="12" fill="#10b981"/>
+  <circle cx="184" cy="236" r="10" fill="#06b6d4"/>
+  <rect x="296" y="226" width="80" height="20" rx="10" fill="#1e293b"/>
+  <!-- Output Paper with Imposition Grid -->
+  <path d="M144 296H368V416C368 429.255 357.255 440 344 440H168C154.745 440 144 429.255 144 416V296Z" fill="#f8fafc" stroke="#10b981" stroke-width="14" stroke-linejoin="round"/>
+  <line x1="256" y1="312" x2="256" y2="424" stroke="#0f172a" stroke-width="8" stroke-dasharray="12 10"/>
+  <rect x="172" y="328" width="60" height="36" rx="4" fill="#10b981" fill-opacity="0.3" stroke="#0f172a" stroke-width="6"/>
+  <rect x="280" y="328" width="60" height="36" rx="4" fill="#06b6d4" fill-opacity="0.3" stroke="#0f172a" stroke-width="6"/>
+  <line x1="172" y1="392" x2="232" y2="392" stroke="#0f172a" stroke-width="8" stroke-linecap="round"/>
+  <line x1="280" y1="392" x2="340" y2="392" stroke="#0f172a" stroke-width="8" stroke-linecap="round"/>
+</svg>

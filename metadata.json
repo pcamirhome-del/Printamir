@@ -1,0 +1,6 @@
+{
+  "name": "Print Amir",
+  "description": "Offline-first desktop-grade print studio, PDF imposition engine (N-Up, RTL/LTR Booklet, 2x2 Poster), universal multi-format document converter, and network printer manager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
