@@ -5,12 +5,14 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   AlignJustify,
   BookOpen,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  CreditCard,
   Download,
   ExternalLink,
   FileSpreadsheet,
@@ -20,6 +22,7 @@ import {
   History,
   Image as ImageIcon,
   Layers,
+  Loader2,
   Maximize,
   Menu,
   Minus,
@@ -29,6 +32,7 @@ import {
   Printer,
   RectangleHorizontal,
   RectangleVertical,
+  RefreshCw,
   Repeat,
   Send,
   Share2,
@@ -57,13 +61,12 @@ import {
   deleteCustomPrinter,
   deletePrintLog,
   enablePersistentLocalCache,
-  loadActiveWorkspace,
   onPrintersSnapshot,
   onPrintLogsSnapshot,
-  saveActiveWorkspace,
   saveCustomPrinter,
 } from './services/db';
 import {
+  buildIdCardPdfBytes,
   buildUnifiedSourcePdf,
   createSample4PagePdfFile,
   detectFileType,
@@ -76,6 +79,7 @@ import {
 import {
   downloadLocalPrintBridgeScript,
   downloadPdfBytes,
+  preflightPrinterCheck,
   preparePrintSheets,
   printPdfViaNativeSpooler,
   sendToLocalLanBridge,
@@ -156,20 +160,41 @@ export default function App() {
   const [imposedResult, setImposedResult] = useState<ImposedOutputResult | null>(
     null
   );
+type PrintDispatchPhase =
+  | 'checking'
+  | 'no-network'
+  | 'printer-offline'
+  | 'ready-bridge'
+  | 'ready-mobile'
+  | 'printing'
+  | 'socket-failed'
+  | 'confirm-printed'
+  | 'success';
+
+interface IdCardSlot {
+  file: File;
+  previewUrl: string;
+}
+
   const [currentSheet, setCurrentSheet] = useState<number>(1);
   const [isBuildingSource, setIsBuildingSource] = useState<boolean>(false);
   const [isImposing, setIsImposing] = useState<boolean>(false);
-  const [workspaceHydrated, setWorkspaceHydrated] = useState<boolean>(false);
-  const skipNextWorkspaceSaveRef = useRef<boolean>(false);
-  const userClearedRef = useRef<boolean>(false);
   const isProcessing = isBuildingSource || isImposing;
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  const pendingArchiveUploadRef = useRef<boolean>(false);
 
-  // Real Print Completion Confirmation Modal
-  const [printSuccessInfo, setPrintSuccessInfo] = useState<{
-    printerName: string;
-    paperSize: string;
-    sheets: number;
+  // ID Card ("بطاقة") Front & Back image slots
+  const [idCardFront, setIdCardFront] = useState<IdCardSlot | null>(null);
+  const [idCardBack, setIdCardBack] = useState<IdCardSlot | null>(null);
+  const idCardFrontInputRef = useRef<HTMLInputElement | null>(null);
+  const idCardBackInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Real In-App Print Execution & Honest Connectivity Modal
+  const [printModal, setPrintModal] = useState<{
+    bytes: Uint8Array;
+    labelSuffix: string;
+    phase: PrintDispatchPhase;
+    errorDetail?: string;
   } | null>(null);
 
   // Printers & History State
@@ -238,64 +263,18 @@ export default function App() {
     };
   }, []);
 
-  // Restore persisted workspace files on startup; fallback to 4-Page Calibration Sample on first launch
+  // Revoke ID Card preview object URLs on unmount
   useEffect(() => {
-    let mounted = true;
-    async function hydrateWorkspace() {
-      const saved = await loadActiveWorkspace();
-      if (!mounted) return;
-
-      if (saved && saved.files.length > 0) {
-        skipNextWorkspaceSaveRef.current = true;
-        userClearedRef.current = false;
-        setUploadedFiles(saved.files);
-        setWorkspaceHydrated(true);
-        return;
-      }
-
-      if (saved && saved.clearedByUser) {
-        skipNextWorkspaceSaveRef.current = true;
-        userClearedRef.current = true;
-        setWorkspaceHydrated(true);
-        return;
-      }
-
-      try {
-        const sampleFile = await createSample4PagePdfFile();
-        if (!mounted) return;
-        skipNextWorkspaceSaveRef.current = true;
-        setUploadedFiles([
-          {
-            id: 'sample-4p',
-            file: sampleFile,
-            name: sampleFile.name,
-            size: sampleFile.size,
-            fileType: 'pdf',
-          },
-        ]);
-      } catch {
-        // Leave queue empty if device cannot allocate sample canvas on startup
-      } finally {
-        if (mounted) {
-          setWorkspaceHydrated(true);
-        }
-      }
-    }
-    hydrateWorkspace();
     return () => {
-      mounted = false;
+      if (idCardFront?.previewUrl) URL.revokeObjectURL(idCardFront.previewUrl);
     };
-  }, []);
+  }, [idCardFront]);
 
-  // Persist active uploaded files to IndexedDB whenever modified so they remain after closing & reopening
   useEffect(() => {
-    if (!workspaceHydrated) return;
-    if (skipNextWorkspaceSaveRef.current) {
-      skipNextWorkspaceSaveRef.current = false;
-      return;
-    }
-    saveActiveWorkspace(uploadedFiles, userClearedRef.current);
-  }, [uploadedFiles, workspaceHydrated]);
+    return () => {
+      if (idCardBack?.previewUrl) URL.revokeObjectURL(idCardBack.previewUrl);
+    };
+  }, [idCardBack]);
 
   const showNotice = useCallback((msg: string) => {
     setStatusToast(msg);
@@ -304,10 +283,39 @@ export default function App() {
     }, 4000);
   }, []);
 
-  // Rebuild unified source PDF when uploaded files or source-level formatting change
+  // Build unified source PDF when uploaded files, ID Card slots, or source-level formatting change
   useEffect(() => {
     let cancelled = false;
     async function buildSource() {
+      if (settings.layoutMode === 'idcard') {
+        if (!idCardFront && !idCardBack) {
+          setSourcePdfBytes(null);
+          setImposedResult(null);
+          setIsBuildingSource(false);
+          return;
+        }
+        setIsBuildingSource(true);
+        try {
+          const bytes = await buildIdCardPdfBytes(
+            idCardFront?.file || null,
+            idCardBack?.file || null,
+            settings
+          );
+          if (!cancelled) {
+            setSourcePdfBytes(bytes);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setSourcePdfBytes(null);
+            setImposedResult(null);
+            showNotice(err instanceof Error ? err.message : 'Parse error');
+          }
+        } finally {
+          if (!cancelled) setIsBuildingSource(false);
+        }
+        return;
+      }
+
       if (uploadedFiles.length === 0) {
         setSourcePdfBytes(null);
         setImposedResult(null);
@@ -336,6 +344,9 @@ export default function App() {
     };
   }, [
     uploadedFiles,
+    idCardFront,
+    idCardBack,
+    settings.layoutMode,
     settings.paperSize,
     settings.orientation,
     settings.autoFitMargins,
@@ -344,6 +355,61 @@ export default function App() {
     settings.excelSheetName,
     showNotice,
   ]);
+
+  // Archive newly uploaded/processed file metadata + WebP thumbnail into Print Logs (IndexedDB)
+  const archiveCurrentJobToLogs = useCallback(
+    async (result: ImposedOutputResult) => {
+      const isIdCard = settings.layoutMode === 'idcard';
+      let fileName = '';
+      let fileType: PrintLogEntry['fileType'] = 'pdf';
+      let fileSize = 0;
+
+      if (isIdCard) {
+        if (!idCardFront && !idCardBack) return;
+        const parts = [idCardFront?.file.name, idCardBack?.file.name].filter(Boolean);
+        fileName = parts.length > 0 ? `ID Card (${parts.join(' + ')})` : 'ID Card';
+        fileType = 'image';
+        fileSize = (idCardFront?.file.size || 0) + (idCardBack?.file.size || 0);
+      } else {
+        if (uploadedFiles.length === 0) return;
+        const primaryFile = uploadedFiles[0];
+        fileName =
+          uploadedFiles.length === 1
+            ? primaryFile.name
+            : `${primaryFile.name} (+${uploadedFiles.length - 1})`;
+        fileType = primaryFile.fileType;
+        fileSize = uploadedFiles.reduce((acc, f) => acc + f.size, 0);
+      }
+
+      const thumbnailDataUrl = await renderFirstSheetThumbnail(
+        result.finalPdfBytes
+      );
+
+      const entry: PrintLogEntry = {
+        id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName,
+        fileType,
+        fileSize,
+        timestamp: Date.now(),
+        printerName: activePrinter.name,
+        printerIp: activePrinter.ipAddress,
+        paperSize: settings.paperSize,
+        orientation: settings.orientation,
+        duplexMode: settings.duplexMode,
+        layoutMode: result.impositionSummary,
+        colorMode: settings.colorMode,
+        quality: settings.quality,
+        copies: settings.copies,
+        collate: settings.collate,
+        totalSheets: result.totalOutputSheets,
+        thumbnailDataUrl,
+      };
+
+      setLogs((prev) => [entry, ...prev]);
+      await addPrintLog(entry);
+    },
+    [uploadedFiles, idCardFront, idCardBack, activePrinter, settings]
+  );
 
   // Re-run mathematical imposition on any layout/print setting change
   const currentRangeTrigger =
@@ -370,6 +436,12 @@ export default function App() {
           setCurrentSheet((prev) =>
             Math.max(1, Math.min(result.totalOutputSheets, prev))
           );
+
+          if (pendingArchiveUploadRef.current) {
+            pendingArchiveUploadRef.current = false;
+            archiveCurrentJobToLogs(result).catch(() => {});
+          }
+
           // Prepare print sheets shortly after preview mounts to avoid worker contention
           printPrepTimer = setTimeout(() => {
             if (!cancelled) {
@@ -417,6 +489,7 @@ export default function App() {
     settings.colorMode,
     settings.quality,
     currentRangeTrigger,
+    archiveCurrentJobToLogs,
     showNotice,
   ]);
 
@@ -430,7 +503,6 @@ export default function App() {
 
   const handleFilesSelected = async (rawFiles: File[]) => {
     if (rawFiles.length === 0) return;
-    userClearedRef.current = false;
     const newItems: UploadedFileItem[] = [];
 
     for (const rawFile of rawFiles) {
@@ -454,16 +526,36 @@ export default function App() {
       });
     }
 
+    pendingArchiveUploadRef.current = true;
     setUploadedFiles((prev) => {
       const filtered = prev.filter((item) => item.id !== 'sample-4p');
       return [...filtered, ...newItems];
     });
+    if (settings.layoutMode === 'idcard') {
+      setSettings((s) => ({ ...s, layoutMode: 'repeat' }));
+    }
     setCurrentSheet(1);
   };
 
+  const handleIdCardFilePick = (side: 'front' | 'back', file: File | undefined) => {
+    if (!file) return;
+    const previewUrl = URL.createObjectURL(file);
+    pendingArchiveUploadRef.current = true;
+    if (side === 'front') {
+      setIdCardFront({ file, previewUrl });
+      setCurrentSheet(1);
+    } else {
+      setIdCardBack({ file, previewUrl });
+      setCurrentSheet(2);
+    }
+  };
+
   const handleLoadSampleDocument = async () => {
-    userClearedRef.current = false;
     const sampleFile = await createSample4PagePdfFile();
+    pendingArchiveUploadRef.current = true;
+    if (settings.layoutMode === 'idcard') {
+      setSettings((s) => ({ ...s, layoutMode: 'repeat' }));
+    }
     setUploadedFiles([
       {
         id: 'sample-4p',
@@ -476,111 +568,135 @@ export default function App() {
     setCurrentSheet(1);
   };
 
-  const logCompletedPrintJob = async () => {
-    if (!imposedResult || uploadedFiles.length === 0) return;
-    const primaryFile = uploadedFiles[0];
-    const combinedName =
-      uploadedFiles.length === 1
-        ? primaryFile.name
-        : `${primaryFile.name} (+${uploadedFiles.length - 1})`;
-    const totalBytes = uploadedFiles.reduce((acc, f) => acc + f.size, 0);
-
-    const thumbnailDataUrl = await renderFirstSheetThumbnail(
-      imposedResult.finalPdfBytes
-    );
-
-    const entry: PrintLogEntry = {
-      id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      fileName: combinedName,
-      fileType: primaryFile.fileType,
-      fileSize: totalBytes,
-      timestamp: Date.now(),
-      printerName: activePrinter.name,
-      printerIp: activePrinter.ipAddress,
-      paperSize: settings.paperSize,
-      orientation: settings.orientation,
-      duplexMode: settings.duplexMode,
-      layoutMode: imposedResult.impositionSummary,
-      colorMode: settings.colorMode,
-      quality: settings.quality,
-      copies: settings.copies,
-      collate: settings.collate,
-      totalSheets: imposedResult.totalOutputSheets,
-      thumbnailDataUrl,
-    };
-
-    setLogs((prev) => [entry, ...prev]);
-    await addPrintLog(entry);
+  const getActiveJobName = () => {
+    if (settings.layoutMode === 'idcard') {
+      return 'ID-Card-Duplex.pdf';
+    }
+    return uploadedFiles[0]?.name || 'Print-Amir.pdf';
   };
 
-  const showPrintSuccess = () => {
+  const logCompletedPrintJob = async () => {
     if (!imposedResult) return;
-    setPrintSuccessInfo({
-      printerName: activePrinter.name,
-      paperSize: settings.paperSize,
-      sheets: imposedResult.physicalSheetCount,
+    await archiveCurrentJobToLogs(imposedResult);
+  };
+
+  // Step 1: Real Pre-Flight Network & Printer Reachability Check inside In-App Modal
+  const runPreflightCheck = async () => {
+    const checkResult = await preflightPrinterCheck(activePrinter);
+    setPrintModal((prev) => {
+      if (!prev) return null;
+      if (!checkResult.networkOnline) {
+        return { ...prev, phase: 'no-network' };
+      }
+      if (!checkResult.printerOnline) {
+        return { ...prev, phase: 'printer-offline' };
+      }
+      if (checkResult.bridgeOnline) {
+        return { ...prev, phase: 'ready-bridge' };
+      }
+      return { ...prev, phase: 'ready-mobile' };
     });
   };
 
-  const handleNativePrint = async (
+  const openPrintDispatchModal = (
     customBytes?: Uint8Array,
     labelSuffix = ''
   ) => {
     if (!imposedResult) return;
     const targetBytes = customBytes || imposedResult.finalPdfBytes;
-    const primaryName = uploadedFiles[0]?.name || 'Print-Amir.pdf';
+    setPrintModal({
+      bytes: targetBytes,
+      labelSuffix,
+      phase: 'checking',
+    });
+    runPreflightCheck();
+  };
+
+  const handleExecuteBridgePrint = async () => {
+    if (!printModal || !imposedResult) return;
+    setPrintModal((prev) => (prev ? { ...prev, phase: 'printing' } : null));
+    const jobName = `${getActiveJobName()}${printModal.labelSuffix}`;
+    const res = await sendToLocalLanBridge(
+      printModal.bytes,
+      activePrinter,
+      jobName
+    );
+    if (res.ok) {
+      await logCompletedPrintJob().catch(() => {});
+      setPrintModal((prev) => (prev ? { ...prev, phase: 'success' } : null));
+    } else {
+      setPrintModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              phase: 'socket-failed',
+              errorDetail: res.message,
+            }
+          : null
+      );
+    }
+  };
+
+  const handleOpenPrinterPortalFromModal = () => {
+    if (!printModal) return;
+    const primaryName = getActiveJobName();
+    downloadPdfBytes(printModal.bytes, primaryName);
+    if (activePrinter.ipAddress) {
+      const a = document.createElement('a');
+      a.href = `http://${activePrinter.ipAddress}`;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+    setPrintModal((prev) => (prev ? { ...prev, phase: 'confirm-printed' } : null));
+  };
+
+  const handleNativeDevicePrintFromModal = async () => {
+    if (!printModal || !imposedResult) return;
+    const jobName = `${getActiveJobName()}${printModal.labelSuffix}`;
     try {
       await printPdfViaNativeSpooler(
-        targetBytes,
+        printModal.bytes,
         settings.paperSize,
         imposedResult.isLandscape,
-        `${primaryName}${labelSuffix}`
+        jobName
       );
-      await logCompletedPrintJob().catch(() => {});
-      showPrintSuccess();
+      setPrintModal((prev) =>
+        prev ? { ...prev, phase: 'confirm-printed' } : null
+      );
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Print failed');
     }
   };
 
-  const handleDirectLanPrint = async () => {
-    if (!imposedResult) return;
-    const primaryName = uploadedFiles[0]?.name || 'Print-Amir.pdf';
-    const res = await sendToLocalLanBridge(
-      imposedResult.finalPdfBytes,
-      activePrinter,
-      primaryName
-    );
-    if (res.ok) {
-      await logCompletedPrintJob();
-      showPrintSuccess();
-    } else {
-      showNotice(res.message);
-    }
+  const handleConfirmManualPrintSuccess = async () => {
+    await logCompletedPrintJob().catch(() => {});
+    setPrintModal((prev) => (prev ? { ...prev, phase: 'success' } : null));
+  };
+
+  const handleDirectLanPrint = () => {
+    openPrintDispatchModal();
   };
 
   const handleMobileSharePrint = async () => {
     if (!imposedResult) return;
-    const primaryName = uploadedFiles[0]?.name || 'Print-Amir.pdf';
     try {
       await sharePdfViaMobileService(
         imposedResult.finalPdfBytes,
-        primaryName,
+        getActiveJobName(),
         activePrinter
       );
-      await logCompletedPrintJob();
-      showPrintSuccess();
     } catch {
       // User cancelled system share sheet
     }
   };
 
-  const handleSaveImposedPdf = async () => {
+  const handleSaveImposedPdf = () => {
     if (!imposedResult) return;
-    const primaryName = uploadedFiles[0]?.name || 'Print-Amir.pdf';
-    downloadPdfBytes(imposedResult.finalPdfBytes, primaryName);
-    await logCompletedPrintJob();
-    showPrintSuccess();
+    downloadPdfBytes(imposedResult.finalPdfBytes, getActiveJobName());
+    showNotice(lang === 'ar' ? 'تم حفظ ملف PDF بنجاح' : 'PDF saved successfully');
   };
 
   const formattedClock = now.toLocaleTimeString(
@@ -618,6 +734,8 @@ export default function App() {
       ? settings.bookletDirection === 'rtl'
         ? t.bookletRtl
         : t.bookletLtr
+      : settings.layoutMode === 'idcard'
+      ? t.tabIdCard
       : t.tabPoster;
 
   const qualityLabel = `${
@@ -770,7 +888,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Hidden File Input */}
+      {/* Hidden File Inputs */}
       <input
         ref={fileInputRef}
         type="file"
@@ -780,6 +898,28 @@ export default function App() {
           const picked = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
           handleFilesSelected(picked);
+        }}
+        className="hidden"
+      />
+      <input
+        ref={idCardFrontInputRef}
+        type="file"
+        accept="image/*"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          handleIdCardFilePick('front', file);
+        }}
+        className="hidden"
+      />
+      <input
+        ref={idCardBackInputRef}
+        type="file"
+        accept="image/*"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          handleIdCardFilePick('back', file);
         }}
         className="hidden"
       />
@@ -848,8 +988,85 @@ export default function App() {
                 </button>
               </div>
 
+              {/* ID Card Dedicated Front & Back Slot Strip when ID Card mode is active */}
+              {settings.layoutMode === 'idcard' && (
+                <div className="p-3.5 rounded-2xl bg-white dark:bg-[#0f172a]/90 border border-emerald-500/40 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                    <span className="flex items-center gap-1.5">
+                      <CreditCard className="w-4 h-4" />
+                      {t.tabIdCard}
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {t.idCardHint}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => idCardFrontInputRef.current?.click()}
+                      className="flex flex-col items-center justify-center gap-1.5 p-2.5 rounded-xl bg-slate-50 dark:bg-[#1e293b] border border-dashed border-emerald-500/50 hover:border-emerald-500 text-xs font-bold cursor-pointer overflow-hidden"
+                    >
+                      {idCardFront ? (
+                        <img
+                          src={idCardFront.previewUrl}
+                          alt={t.idCardFront}
+                          className="w-full h-16 object-contain rounded-lg bg-white"
+                        />
+                      ) : (
+                        <Upload className="w-5 h-5 text-emerald-500" />
+                      )}
+                      <span className="text-[11px] text-slate-700 dark:text-slate-200 truncate max-w-full">
+                        {t.idCardFront}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => idCardBackInputRef.current?.click()}
+                      className="flex flex-col items-center justify-center gap-1.5 p-2.5 rounded-xl bg-slate-50 dark:bg-[#1e293b] border border-dashed border-cyan-500/50 hover:border-cyan-500 text-xs font-bold cursor-pointer overflow-hidden"
+                    >
+                      {idCardBack ? (
+                        <img
+                          src={idCardBack.previewUrl}
+                          alt={t.idCardBack}
+                          className="w-full h-16 object-contain rounded-lg bg-white"
+                        />
+                      ) : (
+                        <Upload className="w-5 h-5 text-cyan-500" />
+                      )}
+                      <span className="text-[11px] text-slate-700 dark:text-slate-200 truncate max-w-full">
+                        {t.idCardBack}
+                      </span>
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCurrentSheet(1)}
+                      className={`py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                        currentSheet === 1
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {t.idCardSwitchFront}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCurrentSheet(2)}
+                      className={`py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                        currentSheet === 2
+                          ? 'bg-cyan-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {t.idCardSwitchBack}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Queued Files Strip */}
-              {uploadedFiles.length > 0 && (
+              {settings.layoutMode !== 'idcard' && uploadedFiles.length > 0 && (
                 <div className="p-3 rounded-2xl bg-white dark:bg-[#0f172a]/90 border border-slate-200 dark:border-slate-800 space-y-2">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
                     <span>
@@ -858,10 +1075,7 @@ export default function App() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        userClearedRef.current = true;
-                        setUploadedFiles([]);
-                      }}
+                      onClick={() => setUploadedFiles([])}
                       className="text-rose-500 hover:text-rose-400 cursor-pointer"
                     >
                       {t.clearFiles}
@@ -889,13 +1103,9 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() =>
-                            setUploadedFiles((prev) => {
-                              const next = prev.filter((f) => f.id !== item.id);
-                              if (next.length === 0) {
-                                userClearedRef.current = true;
-                              }
-                              return next;
-                            })
+                            setUploadedFiles((prev) =>
+                              prev.filter((f) => f.id !== item.id)
+                            )
                           }
                           className="text-slate-400 hover:text-rose-500 cursor-pointer"
                         >
@@ -1181,7 +1391,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={!imposedResult || isProcessing}
-                  onClick={() => handleNativePrint()}
+                  onClick={() => openPrintDispatchModal()}
                   className="w-full flex items-center justify-center gap-2.5 py-3.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-base font-bold shadow-md transition-all cursor-pointer"
                 >
                   <Printer className="w-5 h-5" />
@@ -1195,7 +1405,7 @@ export default function App() {
                       type="button"
                       disabled={!imposedResult.oddPagesPdfBytes}
                       onClick={() =>
-                        handleNativePrint(
+                        openPrintDispatchModal(
                           imposedResult.oddPagesPdfBytes,
                           ' - Step 1'
                         )
@@ -1208,7 +1418,7 @@ export default function App() {
                       type="button"
                       disabled={!imposedResult.evenReversedPdfBytes}
                       onClick={() =>
-                        handleNativePrint(
+                        openPrintDispatchModal(
                           imposedResult.evenReversedPdfBytes,
                           ' - Step 2'
                         )
@@ -1556,24 +1766,32 @@ export default function App() {
               </div>
             )}
 
-            {/* 3. REPEAT (1x/2x/4x) & LAYOUT (N-UP / BOOKLET / POSTER) MODAL */}
+            {/* 3. REPEAT (1x/2x/4x) & LAYOUT (N-UP / BOOKLET / POSTER / ID CARD) MODAL */}
             {activeModal === 'layout' && (
               <div className="space-y-4">
-                {/* 4 Layout Mode Visual Tabs */}
-                <div className="grid grid-cols-4 gap-1.5">
+                {/* Layout Mode Visual Tabs */}
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
                   {(
                     [
                       { id: 'repeat', label: t.tabRepeat },
                       { id: 'nup', label: t.tabNup },
                       { id: 'booklet', label: t.tabBooklet },
                       { id: 'poster', label: t.tabPoster },
+                      { id: 'idcard', label: t.tabIdCard },
                     ] as const
                   ).map((m) => (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() =>
-                        setSettings((s) => ({ ...s, layoutMode: m.id }))
+                        setSettings((s) => ({
+                          ...s,
+                          layoutMode: m.id,
+                          duplexMode:
+                            m.id === 'idcard' && s.duplexMode === 'simplex'
+                              ? 'duplex-long'
+                              : s.duplexMode,
+                        }))
                       }
                       className={`flex flex-col items-center gap-1 py-2.5 px-1 rounded-xl border text-xs font-bold cursor-pointer ${
                         settings.layoutMode === m.id
@@ -1823,6 +2041,82 @@ export default function App() {
                         }`}
                       >
                         {t.cutMarks}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {/* ID CARD: 2 Images Front & Back on 1 Duplex Sheet */}
+                {settings.layoutMode === 'idcard' && (
+                  <div className="space-y-3">
+                    <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs font-bold text-emerald-700 dark:text-emerald-300 text-center">
+                      {t.idCardHint}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => idCardFrontInputRef.current?.click()}
+                        className="flex flex-col items-center justify-center gap-2 p-3 rounded-2xl bg-slate-50 dark:bg-[#0f172a] border-2 border-dashed border-emerald-500/50 hover:border-emerald-500 text-xs font-bold cursor-pointer overflow-hidden"
+                      >
+                        {idCardFront ? (
+                          <img
+                            src={idCardFront.previewUrl}
+                            alt={t.idCardFront}
+                            className="w-full h-24 object-contain rounded-lg bg-white"
+                          />
+                        ) : (
+                          <Upload className="w-7 h-7 text-emerald-500" />
+                        )}
+                        <span className="text-slate-800 dark:text-slate-200">
+                          {t.idCardFront}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => idCardBackInputRef.current?.click()}
+                        className="flex flex-col items-center justify-center gap-2 p-3 rounded-2xl bg-slate-50 dark:bg-[#0f172a] border-2 border-dashed border-cyan-500/50 hover:border-cyan-500 text-xs font-bold cursor-pointer overflow-hidden"
+                      >
+                        {idCardBack ? (
+                          <img
+                            src={idCardBack.previewUrl}
+                            alt={t.idCardBack}
+                            className="w-full h-24 object-contain rounded-lg bg-white"
+                          />
+                        ) : (
+                          <Upload className="w-7 h-7 text-cyan-500" />
+                        )}
+                        <span className="text-slate-800 dark:text-slate-200">
+                          {t.idCardBack}
+                        </span>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCurrentSheet(1);
+                          setActiveModal(null);
+                        }}
+                        className={`py-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                          currentSheet === 1
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : 'bg-slate-50 dark:bg-[#0f172a] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {t.idCardSwitchFront}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCurrentSheet(2);
+                          setActiveModal(null);
+                        }}
+                        className={`py-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                          currentSheet === 2
+                            ? 'bg-cyan-600 border-cyan-600 text-white'
+                            : 'bg-slate-50 dark:bg-[#0f172a] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {t.idCardSwitchBack}
                       </button>
                     </div>
                   </div>
@@ -2130,41 +2424,255 @@ export default function App() {
         </div>
       )}
 
-      {/* REAL PRINT EXECUTION CONFIRMATION MODAL: "تم الطباعة بنجاح ✓" */}
-      {printSuccessInfo && (
+      {/* REAL IN-APP PRINT EXECUTION & HONEST CONNECTIVITY MODAL */}
+      {printModal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-          onClick={() => setPrintSuccessInfo(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (printModal.phase !== 'printing') setPrintModal(null);
+          }}
         >
           <div
-            className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#1e293b] border border-emerald-500/50 p-6 text-center shadow-2xl"
+            className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#1e293b] border border-slate-200 dark:border-slate-700 p-6 text-center shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-14 h-14 mx-auto mb-3 rounded-full bg-emerald-500/15 flex items-center justify-center">
-              <CheckCircle2 className="w-9 h-9 text-emerald-500" />
+            <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                {t.printModalTitle}
+              </h3>
+              {printModal.phase !== 'printing' && (
+                <button
+                  type="button"
+                  onClick={() => setPrintModal(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              )}
             </div>
-            <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-              {t.printSuccessTitle}
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {t.printSuccessSub}
-            </p>
-            <div className="mt-4 p-3 rounded-2xl bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-xs font-mono tabular-nums space-y-1">
+
+            <div className="p-3 rounded-2xl bg-slate-50 dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 text-xs font-mono tabular-nums">
               <div className="font-bold text-slate-800 dark:text-slate-100">
-                {printSuccessInfo.printerName}
+                {activePrinter.name}
               </div>
-              <div className="text-emerald-600 dark:text-emerald-400">
-                {printSuccessInfo.paperSize} · {printSuccessInfo.sheets}{' '}
-                {t.sheetsCount}
+              <div className="text-slate-500 dark:text-slate-400 mt-0.5">
+                {activePrinter.ipAddress} · {settings.paperSize}
+                {imposedResult
+                  ? ` · ${imposedResult.physicalSheetCount} ${t.sheetsCount}`
+                  : ''}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setPrintSuccessInfo(null)}
-              className="mt-5 w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold cursor-pointer"
-            >
-              {t.closeBtn}
-            </button>
+
+            {printModal.phase === 'checking' && (
+              <div className="py-4 space-y-3">
+                <Loader2 className="w-10 h-10 text-emerald-500 animate-spin mx-auto" />
+                <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                  {t.checkingNetwork}
+                </p>
+              </div>
+            )}
+
+            {printModal.phase === 'no-network' && (
+              <div className="space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-full bg-rose-500/15 flex items-center justify-center">
+                  <WifiOff className="w-8 h-8 text-rose-500" />
+                </div>
+                <p className="text-sm font-bold text-rose-600 dark:text-rose-400">
+                  {t.noNetworkError}
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrintModal((p) => (p ? { ...p, phase: 'checking' } : null));
+                      runPreflightCheck();
+                    }}
+                    className="flex items-center justify-center gap-1.5 py-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>{t.retryCheck}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPrintModal(null)}
+                    className="py-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                  >
+                    {t.closeBtn}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {printModal.phase === 'printer-offline' && (
+              <div className="space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-full bg-rose-500/15 flex items-center justify-center">
+                  <AlertTriangle className="w-8 h-8 text-rose-500" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-rose-600 dark:text-rose-400">
+                    {t.printerOfflineError}
+                  </p>
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {activePrinter.name} ({activePrinter.ipAddress})
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrintModal((p) => (p ? { ...p, phase: 'checking' } : null));
+                      runPreflightCheck();
+                    }}
+                    className="flex items-center justify-center gap-1.5 py-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>{t.retryCheck}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPrintModal(null)}
+                    className="py-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                  >
+                    {t.closeBtn}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {printModal.phase === 'ready-bridge' && (
+              <div className="space-y-3">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-xs font-bold">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {t.statusOnline} (TCP {activePrinter.port})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExecuteBridgePrint}
+                  className="w-full flex items-center justify-center gap-2 py-3.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold cursor-pointer"
+                >
+                  <Printer className="w-5 h-5" />
+                  <span>{t.printDirectTcp}</span>
+                </button>
+              </div>
+            )}
+
+            {printModal.phase === 'ready-mobile' && (
+              <div className="space-y-2.5">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-xs font-bold">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>{t.statusOnline}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenPrinterPortalFromModal}
+                  className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  <ExternalLink className="w-4 h-4 shrink-0" />
+                  <span>{t.printViaPortal}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNativeDevicePrintFromModal}
+                  className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  <Printer className="w-4 h-4 shrink-0" />
+                  <span>{t.printViaDevice}</span>
+                </button>
+              </div>
+            )}
+
+            {printModal.phase === 'printing' && (
+              <div className="py-4 space-y-3">
+                <Loader2 className="w-10 h-10 text-emerald-500 animate-spin mx-auto" />
+                <p className="text-sm font-bold text-emerald-600 dark:text-emerald-400">
+                  {t.printingNow}
+                </p>
+              </div>
+            )}
+
+            {printModal.phase === 'socket-failed' && (
+              <div className="space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-full bg-rose-500/15 flex items-center justify-center">
+                  <AlertTriangle className="w-8 h-8 text-rose-500" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-rose-600 dark:text-rose-400">
+                    {t.printFailedSocket}
+                  </p>
+                  {printModal.errorDetail && (
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 break-words">
+                      {printModal.errorDetail}
+                    </p>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExecuteBridgePrint}
+                    className="flex items-center justify-center gap-1.5 py-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>{t.retryCheck}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPrintModal(null)}
+                    className="py-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                  >
+                    {t.closeBtn}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {printModal.phase === 'confirm-printed' && (
+              <div className="space-y-4">
+                <p className="text-sm font-bold text-slate-900 dark:text-white">
+                  {t.confirmPrintedQuestion}
+                </p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleConfirmManualPrintSuccess}
+                    className="py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {t.confirmPrintedYes}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPrintModal(null)}
+                    className="py-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                  >
+                    {t.cancelBtn}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {printModal.phase === 'success' && (
+              <div className="space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-full bg-emerald-500/15 flex items-center justify-center">
+                  <CheckCircle2 className="w-9 h-9 text-emerald-500" />
+                </div>
+                <div>
+                  <h4 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {t.printSuccessTitle}
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    {t.printSuccessSub}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPrintModal(null)}
+                  className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold cursor-pointer"
+                >
+                  {t.closeBtn}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

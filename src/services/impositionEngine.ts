@@ -550,6 +550,31 @@ export async function generateImposedPdf(
     }
 
     impositionSummary = `${repeatCount}× Repeat (${cols}×${rows})`;
+  } else if (settings.layoutMode === 'idcard') {
+    // ID Card Mode: 2 pages (Page 1 = Front, Page 2 = Back) centered identically on 1 physical duplex sheet
+    const cardMargin = settings.autoFitMargins ? 17 : 8;
+    const availW = sheetW - cardMargin * 2;
+    const availH = sheetH - cardMargin * 2;
+
+    for (let pIdx = 0; pIdx < 2; pIdx++) {
+      const page = baseImposedDoc.addPage([sheetW, sheetH]);
+      if (pIdx < totalSourcePages) {
+        const emb = await baseImposedDoc.embedPage(srcDoc.getPage(pIdx));
+        const scale = Math.min(1, availW / emb.width, availH / emb.height);
+        const drawW = emb.width * scale;
+        const drawH = emb.height * scale;
+        const drawX = (sheetW - drawW) / 2;
+        const drawY = (sheetH - drawH) / 2;
+        page.drawPage(emb, {
+          x: drawX,
+          y: drawY,
+          width: drawW,
+          height: drawH,
+        });
+      }
+    }
+
+    impositionSummary = 'ID Card (Front + Back · 1 Duplex Sheet)';
   } else {
     // Standard / N-Up Imposition (1, 2, 4, 6, 8, 9, 16)
     const { cols, rows } = getNUpGrid(settings.nUpPages, isLandscape);

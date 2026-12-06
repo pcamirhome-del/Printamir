@@ -169,11 +169,10 @@ async function decodeImageFileToJpegBytes(file: File): Promise<Uint8Array> {
   }
 }
 
-async function convertImageToPdfPage(
+async function embedImageFileForPdf(
   doc: PDFDocument,
-  file: File,
-  settings: PrintSettings
-): Promise<void> {
+  file: File
+): Promise<Awaited<ReturnType<typeof doc.embedJpg>>> {
   const rawBytes = new Uint8Array(await file.arrayBuffer());
   let embeddedImage: Awaited<ReturnType<typeof doc.embedJpg>> | null = null;
 
@@ -198,6 +197,15 @@ async function convertImageToPdfPage(
     const jpgBytes = await decodeImageFileToJpegBytes(file);
     embeddedImage = await doc.embedJpg(jpgBytes);
   }
+  return embeddedImage;
+}
+
+async function convertImageToPdfPage(
+  doc: PDFDocument,
+  file: File,
+  settings: PrintSettings
+): Promise<void> {
+  const embeddedImage = await embedImageFileForPdf(doc, file);
 
   const imgW = embeddedImage.width || 800;
   const imgH = embeddedImage.height || 600;
@@ -841,4 +849,50 @@ export async function buildUnifiedSourcePdf(
   }
 
   return mergedPdf.save();
+}
+
+/**
+ * Generates a 2-page duplex-aligned PDF for "بطاقة (ID Card)" mode:
+ * Page 1 (Front) and Page 2 (Back) centered at exact matching coordinates on 1 physical sheet.
+ */
+export async function buildIdCardPdfBytes(
+  frontFile: File | null,
+  backFile: File | null,
+  settings: PrintSettings
+): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const paper = PAPER_DIMENSIONS[settings.paperSize];
+  const isLandscape = settings.orientation === 'landscape';
+  const pageW = isLandscape ? paper.heightPt : paper.widthPt;
+  const pageH = isLandscape ? paper.widthPt : paper.heightPt;
+
+  const marginMm = settings.autoFitMargins ? 10 : 6;
+  const marginPt = marginMm * (72 / 25.4);
+  // Standard CR80 ID card width ~85.6mm (242.65pt) scaled comfortably for clear printing while centered identically on both sides
+  const targetBoxW = Math.min(pageW - marginPt * 2, Math.max(255, pageW * 0.56));
+  const targetBoxH = Math.min(pageH - marginPt * 2, pageH * 0.42);
+
+  const drawSide = async (file: File | null) => {
+    const page = doc.addPage([pageW, pageH]);
+    if (!file) return;
+    const embedded = await embedImageFileForPdf(doc, file);
+    const imgW = embedded.width || 856;
+    const imgH = embedded.height || 540;
+    const ratio = Math.min(targetBoxW / imgW, targetBoxH / imgH);
+    const drawW = imgW * ratio;
+    const drawH = imgH * ratio;
+    const drawX = (pageW - drawW) / 2;
+    const drawY = (pageH - drawH) / 2;
+    page.drawImage(embedded, {
+      x: drawX,
+      y: drawY,
+      width: drawW,
+      height: drawH,
+    });
+  };
+
+  await drawSide(frontFile);
+  await drawSide(backFile);
+
+  return doc.save();
 }

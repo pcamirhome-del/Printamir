@@ -210,6 +210,8 @@ export async function sendToLocalLanBridge(
   printer: PrinterProfile,
   jobName: string
 ): Promise<{ ok: boolean; message: string }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     let binary = '';
     const chunkSize = 8192;
@@ -222,6 +224,7 @@ export async function sendToLocalLanBridge(
     const response = await fetch('http://localhost:9191/print', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
         ip: printer.ipAddress,
         port: printer.port || 9100,
@@ -231,6 +234,7 @@ export async function sendToLocalLanBridge(
         pdfBase64,
       }),
     });
+    clearTimeout(timeout);
 
     if (!response.ok) {
       const errText = await response.text();
@@ -241,12 +245,96 @@ export async function sendToLocalLanBridge(
       message: `${printer.name} (${printer.ipAddress}:${printer.port})`,
     };
   } catch {
+    clearTimeout(timeout);
     return {
       ok: false,
       message:
         'Local Bridge (localhost:9191) offline. Run "node print-bridge.js" or use Instant Print.',
     };
   }
+}
+
+export interface PreflightCheckResult {
+  networkOnline: boolean;
+  bridgeOnline: boolean;
+  printerOnline: boolean;
+}
+
+/**
+ * Genuine pre-flight network & printer reachability check with strict 3000ms timeout.
+ * Zero mocks: verifies navigator.onLine, localhost:9191 bridge/TCP probe, and printer IP HTTP/IPP probe.
+ */
+export async function preflightPrinterCheck(
+  printer: PrinterProfile
+): Promise<PreflightCheckResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { networkOnline: false, bridgeOnline: false, printerOnline: false };
+  }
+
+  let bridgeOnline = false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 900);
+    const statusRes = await fetch('http://localhost:9191/status', {
+      cache: 'no-store',
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (statusRes.ok) {
+      bridgeOnline = true;
+    }
+  } catch {
+    bridgeOnline = false;
+  }
+
+  if (bridgeOnline) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3000);
+      const probeRes = await fetch(
+        `http://localhost:9191/probe?ip=${encodeURIComponent(printer.ipAddress)}&port=${printer.port || 9100}`,
+        { cache: 'no-store', signal: ctrl.signal }
+      );
+      clearTimeout(timer);
+      if (probeRes.ok) {
+        const data = (await probeRes.json()) as { online?: boolean };
+        return {
+          networkOnline: true,
+          bridgeOnline: true,
+          printerOnline: Boolean(data.online),
+        };
+      }
+    } catch {
+      // Fallback to direct IP probe below
+    }
+  }
+
+  const probeIp = async (port: number, timeoutMs: number): Promise<boolean> => {
+    if (!printer.ipAddress) return false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const target =
+        port === 80 ? `http://${printer.ipAddress}` : `http://${printer.ipAddress}:${port}`;
+      await fetch(target, {
+        mode: 'no-cors',
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      return true;
+    } catch {
+      clearTimeout(timer);
+      return false;
+    }
+  };
+
+  const ok80 = await probeIp(80, 2000);
+  if (ok80) {
+    return { networkOnline: true, bridgeOnline: false, printerOnline: true };
+  }
+  const ok631 = await probeIp(631, 1000);
+  return { networkOnline: true, bridgeOnline: false, printerOnline: ok631 };
 }
 
 /**

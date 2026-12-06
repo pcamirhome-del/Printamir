@@ -138,6 +138,17 @@ export const LayoutModeIcon: React.FC<{ mode: LayoutMode }> = ({ mode }) => {
       </svg>
     );
   }
+  if (mode === 'idcard') {
+    return (
+      <svg viewBox="0 0 44 36" className="w-8 h-7 shrink-0" fill="none">
+        <rect x="4" y="6" width="36" height="24" rx="3" stroke="currentColor" strokeWidth="2" />
+        <rect x="8" y="11" width="9" height="10" rx="1.5" fill="currentColor" fillOpacity="0.25" stroke="currentColor" strokeWidth="1.4" />
+        <line x1="21" y1="13" x2="35" y2="13" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+        <line x1="21" y1="18" x2="32" y2="18" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+        <line x1="8" y1="25" x2="26" y2="25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
   return (
     <svg viewBox="0 0 40 40" className="w-7 h-7 shrink-0" fill="none">
       <rect x="4" y="4" width="14" height="14" rx="2" stroke="currentColor" strokeWidth="2" />

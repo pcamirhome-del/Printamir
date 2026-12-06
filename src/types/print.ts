@@ -9,7 +9,7 @@ export type PaperOrientation = 'auto' | 'portrait' | 'landscape';
 
 export type DuplexMode = 'simplex' | 'duplex-long' | 'duplex-short' | 'manual-duplex';
 
-export type LayoutMode = 'repeat' | 'nup' | 'booklet' | 'poster';
+export type LayoutMode = 'repeat' | 'nup' | 'booklet' | 'poster' | 'idcard';
 
 export type RepeatCount = 1 | 2 | 4;
 
