@@ -1,5 +1,28 @@
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
-import { PrinterProfile, PrintLogEntry } from '../types/print';
+import {
+  PrinterProfile,
+  PrintLogEntry,
+  SupportedFileType,
+  UploadedFileItem,
+} from '../types/print';
+
+export interface PersistedWorkspaceFile {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  fileType: SupportedFileType;
+  excelSheets?: string[];
+  selectedExcelSheet?: string;
+  buffer: ArrayBuffer;
+}
+
+export interface ActiveWorkspaceRecord {
+  id: 'current_session';
+  files: PersistedWorkspaceFile[];
+  clearedByUser: boolean;
+  updatedAt: number;
+}
 
 interface PrintAmirDB extends DBSchema {
   print_history: {
@@ -11,10 +34,14 @@ interface PrintAmirDB extends DBSchema {
     key: string;
     value: PrinterProfile;
   };
+  active_workspace: {
+    key: string;
+    value: ActiveWorkspaceRecord;
+  };
 }
 
 const DB_NAME = 'print_amir_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const SYNC_CHANNEL_NAME = 'print_amir_realtime_sync_v1';
 
 export const BUILT_IN_PRINTERS: PrinterProfile[] = [
@@ -149,6 +176,9 @@ function getDb() {
         }
         if (!db.objectStoreNames.contains('custom_printers')) {
           db.createObjectStore('custom_printers', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('active_workspace')) {
+          db.createObjectStore('active_workspace', { keyPath: 'id' });
         }
       },
     });
@@ -298,4 +328,69 @@ export async function clearAllPrintLogs(): Promise<void> {
   const db = await getDb();
   await db.clear('print_history');
   await emitLogsUpdate(true);
+}
+
+/**
+ * Persists the currently uploaded workspace files (excluding sample-4p) in IndexedDB
+ * as ArrayBuffers so closing & reopening the browser/PWA preserves active files on the main screen.
+ */
+export async function saveActiveWorkspace(
+  items: UploadedFileItem[],
+  clearedByUser = false
+): Promise<void> {
+  try {
+    const db = await getDb();
+    const realItems = items.filter((item) => item.id !== 'sample-4p');
+    const serialized: PersistedWorkspaceFile[] = await Promise.all(
+      realItems.map(async (item) => ({
+        id: item.id,
+        name: item.name,
+        size: item.size,
+        mimeType: item.file.type || 'application/octet-stream',
+        fileType: item.fileType,
+        excelSheets: item.excelSheets,
+        selectedExcelSheet: item.selectedExcelSheet,
+        buffer: await item.file.arrayBuffer(),
+      }))
+    );
+
+    await db.put('active_workspace', {
+      id: 'current_session',
+      files: serialized,
+      clearedByUser: serialized.length === 0 && clearedByUser,
+      updatedAt: Date.now(),
+    });
+  } catch {
+    // Ignore storage quota / private mode failures gracefully
+  }
+}
+
+export async function loadActiveWorkspace(): Promise<{
+  files: UploadedFileItem[];
+  clearedByUser: boolean;
+} | null> {
+  try {
+    const db = await getDb();
+    const record = await db.get('active_workspace', 'current_session');
+    if (!record) return null;
+
+    const files: UploadedFileItem[] = (record.files || []).map((pf) => ({
+      id: pf.id,
+      file: new File([pf.buffer], pf.name, {
+        type: pf.mimeType || 'application/octet-stream',
+      }),
+      name: pf.name,
+      size: pf.size,
+      fileType: pf.fileType,
+      excelSheets: pf.excelSheets,
+      selectedExcelSheet: pf.selectedExcelSheet,
+    }));
+
+    return {
+      files,
+      clearedByUser: Boolean(record.clearedByUser),
+    };
+  } catch {
+    return null;
+  }
 }

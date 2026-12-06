@@ -4,7 +4,7 @@ import {
   PaperSizeKey,
   PrinterProfile,
 } from '../types/print';
-import { pdfjsLib } from './impositionEngine';
+import { openPdfDocument } from './impositionEngine';
 
 export interface PreparedPrintJob {
   signature: string;
@@ -41,8 +41,7 @@ export async function preparePrintSheets(
   const cached = preparedJobCache.get(sig);
   if (cached) return cached;
 
-  const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
-  const pdfDoc = await loadingTask.promise;
+  const pdfDoc = await openPdfDocument(pdfBytes);
   const pageDataUrls: string[] = [];
 
   const renderScale = 1.8;

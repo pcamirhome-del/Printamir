@@ -47,20 +47,126 @@ function hasArabicChars(text: string): boolean {
 }
 
 async function canvasToJpegBytes(canvas: HTMLCanvasElement, quality = 0.92): Promise<Uint8Array> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      async (blob) => {
-        if (!blob) {
-          reject(new Error('Canvas serialization failed'));
-          return;
-        }
-        const buf = await blob.arrayBuffer();
-        resolve(new Uint8Array(buf));
-      },
-      'image/jpeg',
-      quality
-    );
-  });
+  try {
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
+    });
+    if (blob) {
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+  } catch {
+    // Fallback to toDataURL below
+  }
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const base64 = dataUrl.split(',')[1] || '';
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function hasJpegMagic(bytes: Uint8Array): boolean {
+  return bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+
+function hasPngMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.length > 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  );
+}
+
+async function decodeImageFileToJpegBytes(file: File): Promise<Uint8Array> {
+  const maxDim = 2000;
+  let source: CanvasImageSource | null = null;
+  let natW = 0;
+  let natH = 0;
+  let bitmapToClose: ImageBitmap | null = null;
+
+  // 1. Try hardware-accelerated createImageBitmap first (respects mobile EXIF orientation)
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(file);
+      bitmapToClose = bmp;
+      source = bmp;
+      natW = bmp.width;
+      natH = bmp.height;
+    } catch {
+      // Fallback to HTMLImageElement below
+    }
+  }
+
+  // 2. Fallback to HTMLImageElement via Blob URL (with timeout), then FileReader Data URL
+  if (!source) {
+    const loadImgFromSrc = (src: string) =>
+      new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        const timer = setTimeout(() => reject(new Error('Image decode timeout')), 10000);
+        el.onload = () => {
+          clearTimeout(timer);
+          resolve(el);
+        };
+        el.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error('Image decode failed'));
+        };
+        el.src = src;
+      });
+
+    const blobUrl = URL.createObjectURL(file);
+    try {
+      const img = await loadImgFromSrc(blobUrl);
+      source = img;
+      natW = img.naturalWidth || 800;
+      natH = img.naturalHeight || 600;
+    } catch {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('FileReader failed'));
+        reader.readAsDataURL(file);
+      });
+      const img = await loadImgFromSrc(dataUrl);
+      source = img;
+      natW = img.naturalWidth || 800;
+      natH = img.naturalHeight || 600;
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+
+  try {
+    let w = natW || 800;
+    let h = natH || 600;
+    if (w > maxDim || h > maxDim) {
+      const r = Math.min(maxDim / w, maxDim / h);
+      w = Math.max(1, Math.round(w * r));
+      h = Math.max(1, Math.round(h * r));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(source, 0, 0, w, h);
+    return await canvasToJpegBytes(canvas, 0.91);
+  } finally {
+    if (bitmapToClose && typeof bitmapToClose.close === 'function') {
+      try {
+        bitmapToClose.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 async function convertImageToPdfPage(
@@ -68,48 +174,29 @@ async function convertImageToPdfPage(
   file: File,
   settings: PrintSettings
 ): Promise<void> {
-  const name = file.name.toLowerCase();
-  const isJpeg = file.type === 'image/jpeg' || name.endsWith('.jpg') || name.endsWith('.jpeg');
-  const isPng = file.type === 'image/png' || name.endsWith('.png');
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
+  let embeddedImage: Awaited<ReturnType<typeof doc.embedJpg>> | null = null;
 
-  let embeddedImage: Awaited<ReturnType<typeof doc.embedJpg>>;
-
-  if (isJpeg) {
-    const rawBytes = new Uint8Array(await file.arrayBuffer());
-    embeddedImage = await doc.embedJpg(rawBytes);
-  } else if (isPng) {
-    const rawBytes = new Uint8Array(await file.arrayBuffer());
-    embeddedImage = await doc.embedPng(rawBytes);
-  } else {
-    // WebP / other image formats: fast single-pass canvas -> JPEG conversion
-    const bitmapUrl = URL.createObjectURL(file);
-    try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = (err) => reject(err);
-        el.src = bitmapUrl;
-      });
-      const maxDim = 2000;
-      let w = img.naturalWidth || 800;
-      let h = img.naturalHeight || 600;
-      if (w > maxDim || h > maxDim) {
-        const r = Math.min(maxDim / w, maxDim / h);
-        w = Math.round(w * r);
-        h = Math.round(h * r);
+  // Fast direct embed for standard-sized genuine JPEG/PNG files; fallback automatically on CMYK/EXIF/16-bit/WebP/large files
+  if (rawBytes.byteLength <= 2_500_000) {
+    if (hasJpegMagic(rawBytes)) {
+      try {
+        embeddedImage = await doc.embedJpg(rawBytes);
+      } catch {
+        embeddedImage = null;
       }
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      const jpgBytes = await canvasToJpegBytes(canvas, 0.92);
-      embeddedImage = await doc.embedJpg(jpgBytes);
-    } finally {
-      URL.revokeObjectURL(bitmapUrl);
+    } else if (hasPngMagic(rawBytes)) {
+      try {
+        embeddedImage = await doc.embedPng(rawBytes);
+      } catch {
+        embeddedImage = null;
+      }
     }
+  }
+
+  if (!embeddedImage) {
+    const jpgBytes = await decodeImageFileToJpegBytes(file);
+    embeddedImage = await doc.embedJpg(jpgBytes);
   }
 
   const imgW = embeddedImage.width || 800;
@@ -727,6 +814,14 @@ export async function buildUnifiedSourcePdf(
   items: UploadedFileItem[],
   settings: PrintSettings
 ): Promise<Uint8Array> {
+  // Fast zero-copy path for single PDF file
+  if (items.length === 1 && items[0].fileType === 'pdf') {
+    const rawBytes = new Uint8Array(await items[0].file.arrayBuffer());
+    // Verify PDF is readable by pdf-lib; if valid, return bytes directly
+    await PDFDocument.load(rawBytes, { ignoreEncryption: true });
+    return rawBytes;
+  }
+
   const mergedPdf = await PDFDocument.create();
 
   for (const item of items) {

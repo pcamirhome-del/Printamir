@@ -57,8 +57,10 @@ import {
   deleteCustomPrinter,
   deletePrintLog,
   enablePersistentLocalCache,
+  loadActiveWorkspace,
   onPrintersSnapshot,
   onPrintLogsSnapshot,
+  saveActiveWorkspace,
   saveCustomPrinter,
 } from './services/db';
 import {
@@ -155,7 +157,12 @@ export default function App() {
     null
   );
   const [currentSheet, setCurrentSheet] = useState<number>(1);
-  const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isBuildingSource, setIsBuildingSource] = useState<boolean>(false);
+  const [isImposing, setIsImposing] = useState<boolean>(false);
+  const [workspaceHydrated, setWorkspaceHydrated] = useState<boolean>(false);
+  const skipNextWorkspaceSaveRef = useRef<boolean>(false);
+  const userClearedRef = useRef<boolean>(false);
+  const isProcessing = isBuildingSource || isImposing;
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
   // Real Print Completion Confirmation Modal
@@ -231,12 +238,32 @@ export default function App() {
     };
   }, []);
 
-  // Auto-load 4-Page Calibration Sample on startup (safely guarded for all mobile devices)
+  // Restore persisted workspace files on startup; fallback to 4-Page Calibration Sample on first launch
   useEffect(() => {
     let mounted = true;
-    createSample4PagePdfFile()
-      .then((sampleFile) => {
+    async function hydrateWorkspace() {
+      const saved = await loadActiveWorkspace();
+      if (!mounted) return;
+
+      if (saved && saved.files.length > 0) {
+        skipNextWorkspaceSaveRef.current = true;
+        userClearedRef.current = false;
+        setUploadedFiles(saved.files);
+        setWorkspaceHydrated(true);
+        return;
+      }
+
+      if (saved && saved.clearedByUser) {
+        skipNextWorkspaceSaveRef.current = true;
+        userClearedRef.current = true;
+        setWorkspaceHydrated(true);
+        return;
+      }
+
+      try {
+        const sampleFile = await createSample4PagePdfFile();
         if (!mounted) return;
+        skipNextWorkspaceSaveRef.current = true;
         setUploadedFiles([
           {
             id: 'sample-4p',
@@ -246,14 +273,29 @@ export default function App() {
             fileType: 'pdf',
           },
         ]);
-      })
-      .catch(() => {
+      } catch {
         // Leave queue empty if device cannot allocate sample canvas on startup
-      });
+      } finally {
+        if (mounted) {
+          setWorkspaceHydrated(true);
+        }
+      }
+    }
+    hydrateWorkspace();
     return () => {
       mounted = false;
     };
   }, []);
+
+  // Persist active uploaded files to IndexedDB whenever modified so they remain after closing & reopening
+  useEffect(() => {
+    if (!workspaceHydrated) return;
+    if (skipNextWorkspaceSaveRef.current) {
+      skipNextWorkspaceSaveRef.current = false;
+      return;
+    }
+    saveActiveWorkspace(uploadedFiles, userClearedRef.current);
+  }, [uploadedFiles, workspaceHydrated]);
 
   const showNotice = useCallback((msg: string) => {
     setStatusToast(msg);
@@ -269,9 +311,10 @@ export default function App() {
       if (uploadedFiles.length === 0) {
         setSourcePdfBytes(null);
         setImposedResult(null);
+        setIsBuildingSource(false);
         return;
       }
-      setIsProcessing(true);
+      setIsBuildingSource(true);
       try {
         const bytes = await buildUnifiedSourcePdf(uploadedFiles, settings);
         if (!cancelled) {
@@ -279,10 +322,12 @@ export default function App() {
         }
       } catch (err) {
         if (!cancelled) {
+          setSourcePdfBytes(null);
+          setImposedResult(null);
           showNotice(err instanceof Error ? err.message : 'Parse error');
         }
       } finally {
-        if (!cancelled) setIsProcessing(false);
+        if (!cancelled) setIsBuildingSource(false);
       }
     }
     buildSource();
@@ -306,12 +351,14 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let printPrepTimer: ReturnType<typeof setTimeout> | null = null;
     async function runImposition() {
       if (!sourcePdfBytes) {
         setImposedResult(null);
+        setIsImposing(false);
         return;
       }
-      setIsProcessing(true);
+      setIsImposing(true);
       try {
         const result = await generateImposedPdf(
           sourcePdfBytes,
@@ -323,24 +370,29 @@ export default function App() {
           setCurrentSheet((prev) =>
             Math.max(1, Math.min(result.totalOutputSheets, prev))
           );
-          // Eagerly prepare print sheets in the background so Print button triggers window.print() instantaneously
-          preparePrintSheets(
-            result.finalPdfBytes,
-            settings.paperSize,
-            result.isLandscape
-          ).catch(() => {});
+          // Prepare print sheets shortly after preview mounts to avoid worker contention
+          printPrepTimer = setTimeout(() => {
+            if (!cancelled) {
+              preparePrintSheets(
+                result.finalPdfBytes,
+                settings.paperSize,
+                result.isLandscape
+              ).catch(() => {});
+            }
+          }, 120);
         }
       } catch (err) {
         if (!cancelled) {
           showNotice(err instanceof Error ? err.message : 'Imposition error');
         }
       } finally {
-        if (!cancelled) setIsProcessing(false);
+        if (!cancelled) setIsImposing(false);
       }
     }
     runImposition();
     return () => {
       cancelled = true;
+      if (printPrepTimer) clearTimeout(printPrepTimer);
     };
   }, [
     sourcePdfBytes,
@@ -376,11 +428,12 @@ export default function App() {
     }
   };
 
-  const handleFilesSelected = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  const handleFilesSelected = async (rawFiles: File[]) => {
+    if (rawFiles.length === 0) return;
+    userClearedRef.current = false;
     const newItems: UploadedFileItem[] = [];
 
-    for (const rawFile of Array.from(fileList)) {
+    for (const rawFile of rawFiles) {
       const fileType = detectFileType(rawFile);
       let excelSheets: string[] | undefined;
       let selectedExcelSheet: string | undefined;
@@ -409,6 +462,7 @@ export default function App() {
   };
 
   const handleLoadSampleDocument = async () => {
+    userClearedRef.current = false;
     const sampleFile = await createSample4PagePdfFile();
     setUploadedFiles([
       {
@@ -721,8 +775,12 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".pdf,.jpg,.jpeg,.png,.webp,.docx,.xlsx,.xls,.csv"
-        onChange={(e) => handleFilesSelected(e.target.files)}
+        accept="image/*,.pdf,.jpg,.jpeg,.png,.webp,.docx,.xlsx,.xls,.csv"
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          handleFilesSelected(picked);
+        }}
         className="hidden"
       />
 
@@ -800,7 +858,10 @@ export default function App() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => setUploadedFiles([])}
+                      onClick={() => {
+                        userClearedRef.current = true;
+                        setUploadedFiles([]);
+                      }}
                       className="text-rose-500 hover:text-rose-400 cursor-pointer"
                     >
                       {t.clearFiles}
@@ -828,9 +889,13 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() =>
-                            setUploadedFiles((prev) =>
-                              prev.filter((f) => f.id !== item.id)
-                            )
+                            setUploadedFiles((prev) => {
+                              const next = prev.filter((f) => f.id !== item.id);
+                              if (next.length === 0) {
+                                userClearedRef.current = true;
+                              }
+                              return next;
+                            })
                           }
                           className="text-slate-400 hover:text-rose-500 cursor-pointer"
                         >

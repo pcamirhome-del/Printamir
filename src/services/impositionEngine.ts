@@ -1,5 +1,6 @@
 import { PDFDocument, rgb } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs';
 import {
   ImposedOutputResult,
   NUpPages,
@@ -8,14 +9,21 @@ import {
 } from '../types/print';
 import { compressCanvasToWebpDataUrl } from './mediaCompressor';
 
-// Configure pdfjs-dist legacy worker reliably for mobile browsers, Vite dev, and Vercel production builds
+// Bind pdfjs-dist WorkerMessageHandler locally in-memory so PDF preview & processing
+// never fail or hang due to Web Worker fetch errors, CORS, CSP, offline SW, or mobile module-worker bugs.
 try {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/legacy/build/pdf.worker.min.mjs',
-    import.meta.url
-  ).toString();
+  (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = pdfjsWorker;
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdfjs-worker-inline';
 } catch {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/legacy/build/pdf.worker.min.mjs`;
+  // Fallback if globalThis is frozen
+}
+
+export async function openPdfDocument(pdfBytes: Uint8Array) {
+  const loadingTask = pdfjsLib.getDocument({
+    data: pdfBytes.slice(),
+    verbosity: 0,
+  });
+  return loadingTask.promise;
 }
 
 export { pdfjsLib };
@@ -172,8 +180,7 @@ async function postProcessPdfColorAndQuality(
     settings.quality === 'draft' ? 100 : settings.quality === 'standard' ? 180 : 260;
   const scale = targetDpi / 72;
 
-  const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
-  const pdfDoc = await loadingTask.promise;
+  const pdfDoc = await openPdfDocument(pdfBytes);
   const outDoc = await PDFDocument.create();
 
   for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
@@ -713,8 +720,7 @@ export async function generateImposedPdf(
  */
 export async function renderFirstSheetThumbnail(pdfBytes: Uint8Array): Promise<string | undefined> {
   try {
-    const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
-    const pdf = await loadingTask.promise;
+    const pdf = await openPdfDocument(pdfBytes);
     const page = await pdf.getPage(1);
     const vp = page.getViewport({ scale: 0.35 });
     const canvas = document.createElement('canvas');

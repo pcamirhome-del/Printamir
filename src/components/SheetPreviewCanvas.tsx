@@ -9,7 +9,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { pdfjsLib } from '../services/impositionEngine';
+import { openPdfDocument } from '../services/impositionEngine';
 import { ImposedOutputResult, Language, PAPER_DIMENSIONS, PrintSettings } from '../types/print';
 import { translations } from '../i18n/translations';
 
@@ -38,18 +38,23 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [zoom, setZoom] = useState<number>(1.0);
   const [isRenderingCanvas, setIsRenderingCanvas] = useState<boolean>(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const totalSheets = imposedResult?.totalOutputSheets || 0;
   const safeSheet = Math.max(1, Math.min(totalSheets || 1, currentSheet));
 
-  const cachedDocRef = useRef<{ bytes: Uint8Array; pdf: Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']> } | null>(null);
+  const cachedDocRef = useRef<{ bytes: Uint8Array; pdf: Awaited<ReturnType<typeof openPdfDocument>> } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
 
     async function renderSheet() {
-      if (!imposedResult || !canvasRef.current) return;
+      if (!imposedResult || !canvasRef.current) {
+        setIsRenderingCanvas(false);
+        return;
+      }
+      setPreviewError(null);
       setIsRenderingCanvas(true);
       try {
         let pdf =
@@ -58,10 +63,12 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
             : null;
 
         if (!pdf) {
-          const loadingTask = pdfjsLib.getDocument({
-            data: imposedResult.finalPdfBytes.slice(),
-          });
-          pdf = await loadingTask.promise;
+          pdf = await Promise.race([
+            openPdfDocument(imposedResult.finalPdfBytes),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Preview render timeout')), 15000)
+            ),
+          ]);
           if (cancelled) return;
           cachedDocRef.current = { bytes: imposedResult.finalPdfBytes, pdf };
         }
@@ -89,7 +96,8 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
         canvas.style.width = `${Math.round(unscaledVp.width * fitScale * zoom)}px`;
         canvas.style.height = `${Math.round(unscaledVp.height * fitScale * zoom)}px`;
 
-        const ctx = canvas.getContext('2d')!;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Canvas context unavailable');
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -99,8 +107,12 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
           canvas,
         });
         await renderTask.promise;
-      } catch {
-        // Ignore cancelled render task
+      } catch (err) {
+        if (cancelled) return;
+        const name = (err as { name?: string })?.name;
+        if (name !== 'RenderingCancelledException') {
+          setPreviewError(err instanceof Error ? err.message : 'Preview error');
+        }
       } finally {
         if (!cancelled) {
           setIsRenderingCanvas(false);
@@ -220,6 +232,13 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
         ) : (
           <div className="relative shadow-xl ring-1 ring-slate-300 dark:ring-slate-700 bg-white">
             <canvas ref={canvasRef} className="block" />
+            {previewError && !isRenderingCanvas && !isProcessing && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center p-4 bg-white/95 dark:bg-[#0f172a]/95 text-center">
+                <p className="text-xs font-bold text-rose-600 dark:text-rose-400">
+                  {previewError}
+                </p>
+              </div>
+            )}
           </div>
         )}
       </div>
