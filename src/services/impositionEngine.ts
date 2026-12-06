@@ -463,12 +463,95 @@ export async function generateImposedPdf(
       }
     }
 
-    impositionSummary = `2×2 Poster (4 Sheets) • Page ${targetIdx + 1} • Overlap ${settings.posterOverlapMm}mm`;
+    impositionSummary = `2×2 Poster (4 Sheets) • Page ${targetIdx + 1}`;
+  } else if (settings.layoutMode === 'repeat') {
+    // Same-Page Repeat / Split: 1x (full), 2x (halves), 4x (2x2 grid) of EACH selected page
+    const repeatCount = settings.repeatCount || 1;
+    const cols = repeatCount === 4 ? 2 : repeatCount === 2 ? (isLandscape ? 2 : 1) : 1;
+    const rows = repeatCount === 4 ? 2 : repeatCount === 2 ? (isLandscape ? 1 : 2) : 1;
+
+    const safeMargin = settings.autoFitMargins ? 17 : 4; // 6mm safe printable margin (~17pt)
+    const cellGap = repeatCount === 1 ? 0 : 12;
+
+    const totalAvailW = sheetW - safeMargin * 2 - cellGap * (cols - 1);
+    const totalAvailH = sheetH - safeMargin * 2 - cellGap * (rows - 1);
+    const cellW = totalAvailW / cols;
+    const cellH = totalAvailH / rows;
+
+    const uniqueIndices = Array.from(new Set(selectedIndices));
+    const embeddedMap = new Map<number, Awaited<ReturnType<typeof baseImposedDoc.embedPage>>>();
+    for (const idx of uniqueIndices) {
+      const emb = await baseImposedDoc.embedPage(srcDoc.getPage(idx));
+      embeddedMap.set(idx, emb);
+    }
+
+    for (const srcIdx of selectedIndices) {
+      const page = baseImposedDoc.addPage([sheetW, sheetH]);
+      const emb = embeddedMap.get(srcIdx)!;
+
+      for (let slotIdx = 0; slotIdx < repeatCount; slotIdx++) {
+        const rowFromTop = Math.floor(slotIdx / cols);
+        const colInRow = slotIdx % cols;
+
+        const cellX = safeMargin + colInRow * (cellW + cellGap);
+        const cellY = sheetH - safeMargin - (rowFromTop + 1) * cellH - rowFromTop * cellGap;
+
+        const scale = Math.min(cellW / emb.width, cellH / emb.height);
+        const drawW = emb.width * scale;
+        const drawH = emb.height * scale;
+
+        const drawX = cellX + (cellW - drawW) / 2;
+        const drawY = cellY + (cellH - drawH) / 2;
+
+        page.drawPage(emb, {
+          x: drawX,
+          y: drawY,
+          width: drawW,
+          height: drawH,
+        });
+      }
+
+      // Optional subtle cut guide lines between repeated copies
+      if (settings.repeatCutMarks && repeatCount > 1) {
+        const dashLen = 6;
+        const gapLen = 5;
+        const lineColor = rgb(0.65, 0.72, 0.8);
+
+        if (cols === 2) {
+          const midX = sheetW / 2;
+          for (let y = 10; y < sheetH - 10; y += dashLen + gapLen) {
+            page.drawLine({
+              start: { x: midX, y },
+              end: { x: midX, y: Math.min(sheetH - 10, y + dashLen) },
+              thickness: 0.65,
+              color: lineColor,
+            });
+          }
+        }
+        if (rows === 2) {
+          const midY = sheetH / 2;
+          for (let x = 10; x < sheetW - 10; x += dashLen + gapLen) {
+            page.drawLine({
+              start: { x, y: midY },
+              end: { x: Math.min(sheetW - 10, x + dashLen), y: midY },
+              thickness: 0.65,
+              color: lineColor,
+            });
+          }
+        }
+      }
+    }
+
+    impositionSummary = `${repeatCount}× Repeat (${cols}×${rows})`;
   } else {
     // Standard / N-Up Imposition (1, 2, 4, 6, 8, 9, 16)
     const { cols, rows } = getNUpGrid(settings.nUpPages, isLandscape);
     const cellsPerSheet = cols * rows;
-    const outerMargin = settings.nUpPages === 1 ? 0 : 18;
+    const outerMargin = settings.autoFitMargins
+      ? 17 // 6mm safe printable margin
+      : settings.nUpPages === 1
+      ? 0
+      : 12;
     const cellGap = settings.nUpPages === 1 ? 0 : 10;
 
     const totalAvailW = sheetW - outerMargin * 2 - cellGap * (cols - 1);

@@ -103,7 +103,8 @@ async function convertImageToPdfPage(
     let drawH = canvas.height;
 
     if (settings.imageScaleMode === 'fit') {
-      const margin = 20 * scaleFactor;
+      const marginMm = settings.autoFitMargins ? 6 : 2;
+      const margin = marginMm * (72 / 25.4) * scaleFactor;
       const availW = canvas.width - margin * 2;
       const availH = canvas.height - margin * 2;
       const ratio = Math.min(availW / imgW, availH / imgH);
@@ -118,10 +119,11 @@ async function convertImageToPdfPage(
       drawX = (canvas.width - drawW) / 2;
       drawY = (canvas.height - drawH) / 2;
     } else {
-      // Original size (96 DPI -> 72 pt conversion * scaleFactor)
+      // Original size (96 DPI -> 72 pt conversion * scaleFactor) clamped to safe printable area if autoFitMargins is ON
       const ptW = imgW * 0.75 * scaleFactor;
       const ptH = imgH * 0.75 * scaleFactor;
-      const clampRatio = Math.min(1, (canvas.width * 0.94) / ptW, (canvas.height * 0.94) / ptH);
+      const maxRatio = settings.autoFitMargins ? 0.92 : 0.98;
+      const clampRatio = Math.min(1, (canvas.width * maxRatio) / ptW, (canvas.height * maxRatio) / ptH);
       drawW = ptW * clampRatio;
       drawH = ptH * clampRatio;
       drawX = (canvas.width - drawW) / 2;

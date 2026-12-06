@@ -2,9 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
-  FileSpreadsheet,
   FileText,
-  Image as ImageIcon,
   Loader2,
   Maximize2,
   Upload,
@@ -62,10 +60,9 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
         const page = await pdf.getPage(targetPageNum);
         if (cancelled) return;
 
-        // Calculate base scale so the sheet fits comfortably inside the preview studio
         const unscaledVp = page.getViewport({ scale: 1.0 });
-        const maxDisplayW = 540;
-        const maxDisplayH = 620;
+        const maxDisplayW = 500;
+        const maxDisplayH = 560;
         const fitScale = Math.min(
           maxDisplayW / unscaledVp.width,
           maxDisplayH / unscaledVp.height
@@ -117,51 +114,53 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
 
   const paperInfo = PAPER_DIMENSIONS[settings.paperSize];
   const displayDim = imposedResult?.isLandscape
-    ? `${paperInfo.heightMm} × ${paperInfo.widthMm} mm`
-    : `${paperInfo.widthMm} × ${paperInfo.heightMm} mm`;
+    ? `${paperInfo.heightMm}×${paperInfo.widthMm} mm`
+    : `${paperInfo.widthMm}×${paperInfo.heightMm} mm`;
 
   return (
-    <div className="flex flex-col h-full bg-[#0f172a]/90 border border-slate-800/80 rounded-xl overflow-hidden">
-      {/* Top Preview Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#1e293b]/70 border-b border-slate-800">
-        <div className="flex items-center gap-3">
-          <h2 className="text-sm font-semibold text-slate-100 whitespace-nowrap">
-            {t.previewTitle}
-          </h2>
+    <div className="flex flex-col h-full rounded-2xl bg-white dark:bg-[#0f172a]/90 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+      {/* Minimal Top Bar */}
+      <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-slate-50 dark:bg-[#1e293b]/70 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+          <span className="font-bold text-slate-900 dark:text-white">{settings.paperSize}</span>
+          <span aria-hidden="true">·</span>
+          <span>{displayDim}</span>
           {imposedResult && (
-            <span className="text-xs font-mono tabular-nums text-slate-400">
-              {settings.paperSize} · {displayDim} · {imposedResult.impositionSummary}
-            </span>
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                {imposedResult.impositionSummary}
+              </span>
+            </>
           )}
         </div>
 
-        {/* Zoom Controls */}
         {imposedResult && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
-              className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 transition-colors cursor-pointer"
-              title={t.zoomOut}
+              className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              aria-label="Zoom out"
             >
               <ZoomOut className="w-4 h-4" />
             </button>
-            <span className="text-xs font-mono tabular-nums text-slate-300 px-2">
+            <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 px-1.5">
               {Math.round(zoom * 100)}%
             </span>
             <button
               type="button"
               onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
-              className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 transition-colors cursor-pointer"
-              title={t.zoomIn}
+              className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              aria-label="Zoom in"
             >
               <ZoomIn className="w-4 h-4" />
             </button>
             <button
               type="button"
               onClick={() => setZoom(1.0)}
-              className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 text-xs transition-colors cursor-pointer"
-              title={t.zoomReset}
+              className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              aria-label="Reset zoom"
             >
               <Maximize2 className="w-4 h-4" />
             </button>
@@ -169,92 +168,60 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
         )}
       </div>
 
-      {/* Main Canvas Stage */}
-      <div className="relative flex-1 min-h-[420px] flex items-center justify-center p-6 overflow-auto bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:16px_16px]">
+      {/* Live Paper Stage */}
+      <div className="relative flex-1 min-h-[380px] sm:min-h-[480px] flex items-center justify-center p-4 sm:p-6 overflow-auto bg-slate-100/80 dark:bg-[#0b1120] [background-image:radial-gradient(rgba(148,163,184,0.25)_1px,transparent_1px)] [background-size:16px_16px]">
         {(isProcessing || isRenderingCanvas) && (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#0b1120]/75 backdrop-blur-xs">
-            <Loader2 className="w-8 h-8 text-emerald-400 animate-spin mb-2" />
-            <p className="text-sm font-medium text-slate-200">{t.processingPdf}</p>
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-white/75 dark:bg-[#0b1120]/75 backdrop-blur-xs">
+            <Loader2 className="w-8 h-8 text-emerald-500 animate-spin mb-2" />
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              {t.processing}
+            </p>
           </div>
         )}
 
         {!imposedResult && !isProcessing ? (
-          <div className="max-w-md text-center p-8 rounded-xl bg-[#1e293b]/50 border border-slate-800">
-            <div className="flex items-center justify-center gap-3 mb-4 text-emerald-400">
-              <FileText className="w-7 h-7" />
-              <ImageIcon className="w-7 h-7 text-cyan-400" />
-              <FileSpreadsheet className="w-7 h-7 text-emerald-400" />
-            </div>
-            <h3 className="text-base font-semibold text-slate-100 mb-2">
-              {t.noDocumentLoaded}
+          <div className="max-w-xs text-center p-6 rounded-2xl bg-white dark:bg-[#1e293b]/80 border border-slate-200 dark:border-slate-700 shadow-sm">
+            <Upload className="w-10 h-10 text-emerald-500 mx-auto mb-3" />
+            <h3 className="text-base font-bold text-slate-900 dark:text-white mb-1">
+              {t.noFileTitle}
             </h3>
-            <p className="text-xs text-slate-400 leading-relaxed mb-6">
-              {t.noDocumentSub}
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-mono mb-5">
+              {t.noFileHint}
             </p>
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
+            <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={onTriggerUpload}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
               >
                 <Upload className="w-4 h-4" />
-                <span>{t.browseFiles}</span>
+                <span>{t.btnUpload}</span>
               </button>
               <button
                 type="button"
                 onClick={onLoadSample}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/30 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-cyan-300 text-xs font-bold cursor-pointer whitespace-nowrap"
               >
                 <FileText className="w-4 h-4" />
-                <span>{t.loadSampleDoc}</span>
+                <span>{t.btnSample}</span>
               </button>
             </div>
           </div>
         ) : (
-          <div className="relative flex items-center justify-center">
-            <div className="relative shadow-2xl ring-1 ring-slate-700/80 bg-white transition-transform duration-150">
-              <canvas ref={canvasRef} className="block" />
-            </div>
+          <div className="relative shadow-xl ring-1 ring-slate-300 dark:ring-slate-700 bg-white">
+            <canvas ref={canvasRef} className="block" />
           </div>
         )}
       </div>
 
-      {/* Bottom Sheet Navigation & Metrics Bar */}
+      {/* Bottom Sheet Navigation */}
       {imposedResult && (
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#1e293b]/70 border-t border-slate-800">
-          <div className="flex items-center gap-4 text-xs text-slate-300 font-mono tabular-nums">
-            <span>
-              {t.sourcePages} <strong className="text-white">{imposedResult.totalSourcePages}</strong>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {t.physicalSheets}{' '}
-              <strong className="text-emerald-400">{imposedResult.physicalSheetCount}</strong>
-            </span>
-            {settings.layoutMode === 'booklet' && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-cyan-300">
-                  {safeSheet % 2 === 1
-                    ? lang === 'ar'
-                      ? 'الوجه الأمامي للورقة'
-                      : 'Front Side'
-                    : lang === 'ar'
-                    ? 'الوجه الخلفي للورقة'
-                    : 'Back Side'}
-                </span>
-              </>
-            )}
-            {settings.layoutMode === 'poster' && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-cyan-300">
-                  {['Top-Left (1/4)', 'Top-Right (2/4)', 'Bottom-Left (3/4)', 'Bottom-Right (4/4)'][
-                    (safeSheet - 1) % 4
-                  ]}
-                </span>
-              </>
-            )}
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 bg-slate-50 dark:bg-[#1e293b]/70 border-t border-slate-200 dark:border-slate-800">
+          <div className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+            <strong className="text-emerald-600 dark:text-emerald-400">
+              {imposedResult.physicalSheetCount}
+            </strong>{' '}
+            {t.sheetsCount}
           </div>
 
           <div className="flex items-center gap-2">
@@ -262,7 +229,7 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
               type="button"
               disabled={safeSheet <= 1}
               onClick={() => onSheetChange(safeSheet - 1)}
-              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 transition-colors cursor-pointer"
+              className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-40 text-slate-700 dark:text-slate-200 cursor-pointer"
             >
               {lang === 'ar' ? (
                 <ChevronRight className="w-4 h-4" />
@@ -270,14 +237,15 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
                 <ChevronLeft className="w-4 h-4" />
               )}
             </button>
-            <span className="text-xs font-mono tabular-nums text-slate-200 px-2 whitespace-nowrap">
-              {t.sheetOf} <strong>{safeSheet}</strong> {t.of} <strong>{totalSheets}</strong>
+            <span className="text-xs font-mono tabular-nums text-slate-800 dark:text-slate-100 px-1.5 whitespace-nowrap">
+              {t.sheetLabel} <strong>{safeSheet}</strong> {t.ofLabel}{' '}
+              <strong>{totalSheets}</strong>
             </span>
             <button
               type="button"
               disabled={safeSheet >= totalSheets}
               onClick={() => onSheetChange(safeSheet + 1)}
-              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 transition-colors cursor-pointer"
+              className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-40 text-slate-700 dark:text-slate-200 cursor-pointer"
             >
               {lang === 'ar' ? (
                 <ChevronLeft className="w-4 h-4" />

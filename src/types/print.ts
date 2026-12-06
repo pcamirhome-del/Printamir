@@ -1,4 +1,5 @@
 export type Language = 'ar' | 'en';
+export type ThemeMode = 'light' | 'dark';
 
 export type SupportedFileType = 'pdf' | 'image' | 'word' | 'excel';
 
@@ -8,7 +9,9 @@ export type PaperOrientation = 'auto' | 'portrait' | 'landscape';
 
 export type DuplexMode = 'simplex' | 'duplex-long' | 'duplex-short' | 'manual-duplex';
 
-export type LayoutMode = 'nup' | 'booklet' | 'poster';
+export type LayoutMode = 'repeat' | 'nup' | 'booklet' | 'poster';
+
+export type RepeatCount = 1 | 2 | 4;
 
 export type NUpPages = 1 | 2 | 4 | 6 | 8 | 9 | 16;
 
@@ -35,8 +38,8 @@ export interface PaperDimension {
 export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
   A4: {
     key: 'A4',
-    labelAr: 'A4 (210 × 297 مم)',
-    labelEn: 'A4 (210 × 297 mm)',
+    labelAr: 'A4',
+    labelEn: 'A4',
     widthMm: 210,
     heightMm: 297,
     widthPt: 595.28,
@@ -44,8 +47,8 @@ export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
   },
   A3: {
     key: 'A3',
-    labelAr: 'A3 (297 × 420 مم)',
-    labelEn: 'A3 (297 × 420 mm)',
+    labelAr: 'A3',
+    labelEn: 'A3',
     widthMm: 297,
     heightMm: 420,
     widthPt: 841.89,
@@ -53,8 +56,8 @@ export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
   },
   A5: {
     key: 'A5',
-    labelAr: 'A5 (148 × 210 مم)',
-    labelEn: 'A5 (148 × 210 mm)',
+    labelAr: 'A5',
+    labelEn: 'A5',
     widthMm: 148,
     heightMm: 210,
     widthPt: 419.53,
@@ -62,8 +65,8 @@ export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
   },
   Letter: {
     key: 'Letter',
-    labelAr: 'Letter (215.9 × 279.4 مم)',
-    labelEn: 'Letter (215.9 × 279.4 mm)',
+    labelAr: 'Letter',
+    labelEn: 'Letter',
     widthMm: 215.9,
     heightMm: 279.4,
     widthPt: 612,
@@ -71,8 +74,8 @@ export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
   },
   Legal: {
     key: 'Legal',
-    labelAr: 'Legal (215.9 × 355.6 مم)',
-    labelEn: 'Legal (215.9 × 355.6 mm)',
+    labelAr: 'Legal',
+    labelEn: 'Legal',
     widthMm: 215.9,
     heightMm: 355.6,
     widthPt: 612,
@@ -80,8 +83,8 @@ export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
   },
   B5: {
     key: 'B5',
-    labelAr: 'B5 (176 × 250 مم)',
-    labelEn: 'B5 (176 × 250 mm)',
+    labelAr: 'B5',
+    labelEn: 'B5',
     widthMm: 176,
     heightMm: 250,
     widthPt: 498.9,
@@ -92,14 +95,17 @@ export const PAPER_DIMENSIONS: Record<PaperSizeKey, PaperDimension> = {
 export interface PrintSettings {
   paperSize: PaperSizeKey;
   orientation: PaperOrientation;
+  autoFitMargins: boolean; // Default ON: safe 6mm margins & proportional scaling
   duplexMode: DuplexMode;
   layoutMode: LayoutMode;
+  repeatCount: RepeatCount; // 1x, 2x, 4x same-page repeat
+  repeatCutMarks: boolean;
   nUpPages: NUpPages;
   nUpBorders: boolean;
   readingDirection: ReadingDirection;
   bookletDirection: ReadingDirection;
-  posterTargetPage: number; // 1-indexed
-  posterOverlapMm: number; // e.g., 5mm or 0mm
+  posterTargetPage: number;
+  posterOverlapMm: number;
   posterCutMarks: boolean;
   imageScaleMode: ImageScaleMode;
   excelFitColumns: boolean;
@@ -129,14 +135,22 @@ export interface PrinterProfile {
   model: string;
   ipAddress: string;
   hostname: string;
-  port: number; // 9100 or 631
-  isColor: boolean; // false = Monochrome (B&W)
+  port: number;
+  isColor: boolean;
   maxPaperSize: PaperSizeKey;
   supportedSizes: PaperSizeKey[];
   supportsDuplex: boolean;
   isBuiltIn?: boolean;
   specsAr: string;
   specsEn: string;
+}
+
+export interface DiscoveredPrinter {
+  ip: string;
+  port: number;
+  brandGuess: PrinterProfile['brand'];
+  name: string;
+  via: 'bridge-tcp' | 'web-probe';
 }
 
 export interface PrintLogEntry {
@@ -165,7 +179,7 @@ export interface ImposedOutputResult {
   evenReversedPdfBytes?: Uint8Array;
   totalSourcePages: number;
   totalOutputSheets: number;
-  physicalSheetCount: number; // taking duplex into account
+  physicalSheetCount: number;
   effectiveWidthPt: number;
   effectiveHeightPt: number;
   isLandscape: boolean;

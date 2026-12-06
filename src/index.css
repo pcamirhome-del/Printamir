@@ -9,8 +9,6 @@
 
   html {
     font-family: var(--font-sans);
-    background-color: #0b1120;
-    color: #f1f5f9;
   }
 
   /* Prevent iOS Safari auto-zoom on form controls by enforcing minimum 16px */
@@ -28,14 +26,14 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(51, 65, 85, 0.8);
+  background: rgba(100, 116, 139, 0.45);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(16, 185, 129, 0.6);
+  background: rgba(16, 185, 129, 0.7);
 }
