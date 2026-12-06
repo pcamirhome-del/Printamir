@@ -42,6 +42,8 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
   const totalSheets = imposedResult?.totalOutputSheets || 0;
   const safeSheet = Math.max(1, Math.min(totalSheets || 1, currentSheet));
 
+  const cachedDocRef = useRef<{ bytes: Uint8Array; pdf: Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']> } | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
@@ -50,11 +52,19 @@ export const SheetPreviewCanvas: React.FC<SheetPreviewCanvasProps> = ({
       if (!imposedResult || !canvasRef.current) return;
       setIsRenderingCanvas(true);
       try {
-        const loadingTask = pdfjsLib.getDocument({
-          data: imposedResult.finalPdfBytes.slice(),
-        });
-        const pdf = await loadingTask.promise;
-        if (cancelled) return;
+        let pdf =
+          cachedDocRef.current && cachedDocRef.current.bytes === imposedResult.finalPdfBytes
+            ? cachedDocRef.current.pdf
+            : null;
+
+        if (!pdf) {
+          const loadingTask = pdfjsLib.getDocument({
+            data: imposedResult.finalPdfBytes.slice(),
+          });
+          pdf = await loadingTask.promise;
+          if (cancelled) return;
+          cachedDocRef.current = { bytes: imposedResult.finalPdfBytes, pdf };
+        }
 
         const targetPageNum = Math.max(1, Math.min(pdf.numPages, safeSheet));
         const page = await pdf.getPage(targetPageNum);

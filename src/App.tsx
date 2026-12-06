@@ -71,10 +71,10 @@ import {
   generateImposedPdf,
   renderFirstSheetThumbnail,
 } from './services/impositionEngine';
-import { compressImageFileToWebp } from './services/mediaCompressor';
 import {
   downloadLocalPrintBridgeScript,
   downloadPdfBytes,
+  preparePrintSheets,
   printPdfViaNativeSpooler,
   sendToLocalLanBridge,
   sharePdfViaMobileService,
@@ -301,6 +301,9 @@ export default function App() {
   ]);
 
   // Re-run mathematical imposition on any layout/print setting change
+  const currentRangeTrigger =
+    settings.pageRangeMode === 'current' ? currentSheet : 0;
+
   useEffect(() => {
     let cancelled = false;
     async function runImposition() {
@@ -313,13 +316,19 @@ export default function App() {
         const result = await generateImposedPdf(
           sourcePdfBytes,
           settings,
-          currentSheet
+          currentRangeTrigger || 1
         );
         if (!cancelled) {
           setImposedResult(result);
           setCurrentSheet((prev) =>
             Math.max(1, Math.min(result.totalOutputSheets, prev))
           );
+          // Eagerly prepare print sheets in the background so Print button triggers window.print() instantaneously
+          preparePrintSheets(
+            result.finalPdfBytes,
+            settings.paperSize,
+            result.isLandscape
+          ).catch(() => {});
         }
       } catch (err) {
         if (!cancelled) {
@@ -355,7 +364,7 @@ export default function App() {
     settings.customPageRange,
     settings.colorMode,
     settings.quality,
-    currentSheet,
+    currentRangeTrigger,
     showNotice,
   ]);
 
@@ -373,22 +382,19 @@ export default function App() {
 
     for (const rawFile of Array.from(fileList)) {
       const fileType = detectFileType(rawFile);
-      let processedFile = rawFile;
       let excelSheets: string[] | undefined;
       let selectedExcelSheet: string | undefined;
 
-      if (fileType === 'image') {
-        processedFile = await compressImageFileToWebp(rawFile, 100 * 1024);
-      } else if (fileType === 'excel') {
+      if (fileType === 'excel') {
         excelSheets = await inspectExcelSheets(rawFile);
         selectedExcelSheet = excelSheets[0];
       }
 
       newItems.push({
-        id: `${processedFile.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        file: processedFile,
-        name: processedFile.name,
-        size: processedFile.size,
+        id: `${rawFile.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        file: rawFile,
+        name: rawFile.name,
+        size: rawFile.size,
         fileType,
         excelSheets,
         selectedExcelSheet,
@@ -469,14 +475,18 @@ export default function App() {
     if (!imposedResult) return;
     const targetBytes = customBytes || imposedResult.finalPdfBytes;
     const primaryName = uploadedFiles[0]?.name || 'Print-Amir.pdf';
-    await printPdfViaNativeSpooler(
-      targetBytes,
-      settings.paperSize,
-      imposedResult.isLandscape,
-      `${primaryName}${labelSuffix}`
-    );
-    await logCompletedPrintJob();
-    showPrintSuccess();
+    try {
+      await printPdfViaNativeSpooler(
+        targetBytes,
+        settings.paperSize,
+        imposedResult.isLandscape,
+        `${primaryName}${labelSuffix}`
+      );
+      await logCompletedPrintJob().catch(() => {});
+      showPrintSuccess();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Print failed');
+    }
   };
 
   const handleDirectLanPrint = async () => {

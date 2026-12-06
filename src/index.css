@@ -37,3 +37,52 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(16, 185, 129, 0.7);
 }
+
+/* Universal Print Stage: hidden on screen, full-bleed sheets during native OS print */
+#print-amir-sheet-stage {
+  display: none;
+}
+
+@media print {
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  #root {
+    display: none !important;
+  }
+
+  #print-amir-sheet-stage {
+    display: block !important;
+    width: 100%;
+    background: #ffffff;
+  }
+
+  .print-amir-sheet-page {
+    width: 100%;
+    page-break-after: always;
+    break-after: page;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .print-amir-sheet-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
+  .print-amir-sheet-page img {
+    width: 100%;
+    height: auto;
+    max-height: 100vh;
+    object-fit: contain;
+    display: block;
+  }
+}

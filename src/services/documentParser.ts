@@ -46,7 +46,7 @@ function hasArabicChars(text: string): boolean {
   return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(text);
 }
 
-async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+async function canvasToJpegBytes(canvas: HTMLCanvasElement, quality = 0.92): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       async (blob) => {
@@ -57,8 +57,8 @@ async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> 
         const buf = await blob.arrayBuffer();
         resolve(new Uint8Array(buf));
       },
-      'image/png',
-      1.0
+      'image/jpeg',
+      quality
     );
   });
 }
@@ -68,82 +68,94 @@ async function convertImageToPdfPage(
   file: File,
   settings: PrintSettings
 ): Promise<void> {
-  const bitmapUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = (err) => reject(err);
-      el.src = bitmapUrl;
-    });
+  const name = file.name.toLowerCase();
+  const isJpeg = file.type === 'image/jpeg' || name.endsWith('.jpg') || name.endsWith('.jpeg');
+  const isPng = file.type === 'image/png' || name.endsWith('.png');
 
-    const paper = PAPER_DIMENSIONS[settings.paperSize];
-    const isLandscape =
-      settings.orientation === 'landscape' ||
-      (settings.orientation === 'auto' && img.naturalWidth > img.naturalHeight);
+  let embeddedImage: Awaited<ReturnType<typeof doc.embedJpg>>;
 
-    const pageW = isLandscape ? paper.heightPt : paper.widthPt;
-    const pageH = isLandscape ? paper.widthPt : paper.heightPt;
-
-    // Render image through canvas to normalize WebP/PNG/JPEG and apply high quality
-    const scaleFactor = settings.quality === 'draft' ? 1.5 : settings.quality === 'standard' ? 2.2 : 3.0;
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(pageW * scaleFactor);
-    canvas.height = Math.round(pageH * scaleFactor);
-    const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    const imgW = img.naturalWidth || 800;
-    const imgH = img.naturalHeight || 600;
-
-    let drawX = 0;
-    let drawY = 0;
-    let drawW = canvas.width;
-    let drawH = canvas.height;
-
-    if (settings.imageScaleMode === 'fit') {
-      const marginMm = settings.autoFitMargins ? 6 : 2;
-      const margin = marginMm * (72 / 25.4) * scaleFactor;
-      const availW = canvas.width - margin * 2;
-      const availH = canvas.height - margin * 2;
-      const ratio = Math.min(availW / imgW, availH / imgH);
-      drawW = imgW * ratio;
-      drawH = imgH * ratio;
-      drawX = (canvas.width - drawW) / 2;
-      drawY = (canvas.height - drawH) / 2;
-    } else if (settings.imageScaleMode === 'fill') {
-      const ratio = Math.max(canvas.width / imgW, canvas.height / imgH);
-      drawW = imgW * ratio;
-      drawH = imgH * ratio;
-      drawX = (canvas.width - drawW) / 2;
-      drawY = (canvas.height - drawH) / 2;
-    } else {
-      // Original size (96 DPI -> 72 pt conversion * scaleFactor) clamped to safe printable area if autoFitMargins is ON
-      const ptW = imgW * 0.75 * scaleFactor;
-      const ptH = imgH * 0.75 * scaleFactor;
-      const maxRatio = settings.autoFitMargins ? 0.92 : 0.98;
-      const clampRatio = Math.min(1, (canvas.width * maxRatio) / ptW, (canvas.height * maxRatio) / ptH);
-      drawW = ptW * clampRatio;
-      drawH = ptH * clampRatio;
-      drawX = (canvas.width - drawW) / 2;
-      drawY = (canvas.height - drawH) / 2;
+  if (isJpeg) {
+    const rawBytes = new Uint8Array(await file.arrayBuffer());
+    embeddedImage = await doc.embedJpg(rawBytes);
+  } else if (isPng) {
+    const rawBytes = new Uint8Array(await file.arrayBuffer());
+    embeddedImage = await doc.embedPng(rawBytes);
+  } else {
+    // WebP / other image formats: fast single-pass canvas -> JPEG conversion
+    const bitmapUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = (err) => reject(err);
+        el.src = bitmapUrl;
+      });
+      const maxDim = 2000;
+      let w = img.naturalWidth || 800;
+      let h = img.naturalHeight || 600;
+      if (w > maxDim || h > maxDim) {
+        const r = Math.min(maxDim / w, maxDim / h);
+        w = Math.round(w * r);
+        h = Math.round(h * r);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const jpgBytes = await canvasToJpegBytes(canvas, 0.92);
+      embeddedImage = await doc.embedJpg(jpgBytes);
+    } finally {
+      URL.revokeObjectURL(bitmapUrl);
     }
-
-    ctx.drawImage(img, drawX, drawY, drawW, drawH);
-
-    const pngBytes = await canvasToPngBytes(canvas);
-    const embeddedPng = await doc.embedPng(pngBytes);
-    const page = doc.addPage([pageW, pageH]);
-    page.drawImage(embeddedPng, {
-      x: 0,
-      y: 0,
-      width: pageW,
-      height: pageH,
-    });
-  } finally {
-    URL.revokeObjectURL(bitmapUrl);
   }
+
+  const imgW = embeddedImage.width || 800;
+  const imgH = embeddedImage.height || 600;
+  const paper = PAPER_DIMENSIONS[settings.paperSize];
+  const isLandscape =
+    settings.orientation === 'landscape' ||
+    (settings.orientation === 'auto' && imgW > imgH);
+
+  const pageW = isLandscape ? paper.heightPt : paper.widthPt;
+  const pageH = isLandscape ? paper.widthPt : paper.heightPt;
+
+  let drawW = pageW;
+  let drawH = pageH;
+
+  if (settings.imageScaleMode === 'fit') {
+    const marginMm = settings.autoFitMargins ? 6 : 2;
+    const margin = marginMm * (72 / 25.4);
+    const availW = pageW - margin * 2;
+    const availH = pageH - margin * 2;
+    const ratio = Math.min(availW / imgW, availH / imgH);
+    drawW = imgW * ratio;
+    drawH = imgH * ratio;
+  } else if (settings.imageScaleMode === 'fill') {
+    const ratio = Math.max(pageW / imgW, pageH / imgH);
+    drawW = imgW * ratio;
+    drawH = imgH * ratio;
+  } else {
+    const ptW = imgW * 0.75;
+    const ptH = imgH * 0.75;
+    const maxRatio = settings.autoFitMargins ? 0.92 : 0.98;
+    const clampRatio = Math.min(1, (pageW * maxRatio) / ptW, (pageH * maxRatio) / ptH);
+    drawW = ptW * clampRatio;
+    drawH = ptH * clampRatio;
+  }
+
+  const drawX = (pageW - drawW) / 2;
+  const drawY = (pageH - drawH) / 2;
+
+  const page = doc.addPage([pageW, pageH]);
+  page.drawImage(embeddedImage, {
+    x: drawX,
+    y: drawY,
+    width: drawW,
+    height: drawH,
+  });
 }
 
 interface ParsedBlock {
@@ -315,8 +327,8 @@ async function convertWordToPdfPages(
   let cursorY = marginY + Math.round(12 * scale);
 
   const flushPage = async () => {
-    const pngBytes = await canvasToPngBytes(current.canvas);
-    const embedded = await doc.embedPng(pngBytes);
+    const jpgBytes = await canvasToJpegBytes(current.canvas, 0.92);
+    const embedded = await doc.embedJpg(jpgBytes);
     const p = doc.addPage([pageW, pageH]);
     p.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
   };
@@ -553,8 +565,8 @@ async function convertExcelToPdfPages(
       y += rowH;
     });
 
-    const pngBytes = await canvasToPngBytes(canvas);
-    const embedded = await doc.embedPng(pngBytes);
+    const jpgBytes = await canvasToJpegBytes(canvas, 0.92);
+    const embedded = await doc.embedJpg(jpgBytes);
     const p = doc.addPage([pageW, pageH]);
     p.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
   }
@@ -696,8 +708,8 @@ export async function createSample4PagePdfFile(): Promise<File> {
     ctx.textAlign = 'right';
     ctx.fillText(`ISO A4 (210 × 297 mm)`, canvas.width - 56 * scale, canvas.height - 52 * scale);
 
-    const pngBytes = await canvasToPngBytes(canvas);
-    const embedded = await doc.embedPng(pngBytes);
+    const jpgBytes = await canvasToJpegBytes(canvas, 0.9);
+    const embedded = await doc.embedJpg(jpgBytes);
     const page = doc.addPage([pageW, pageH]);
     page.drawImage(embedded, { x: 0, y: 0, width: pageW, height: pageH });
   }

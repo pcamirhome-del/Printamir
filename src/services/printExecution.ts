@@ -6,27 +6,46 @@ import {
 } from '../types/print';
 import { pdfjsLib } from './impositionEngine';
 
+export interface PreparedPrintJob {
+  signature: string;
+  pageDataUrls: string[];
+  widthMm: number;
+  heightMm: number;
+}
+
+const preparedJobCache = new Map<string, PreparedPrintJob>();
+
+function computeBytesSignature(bytes: Uint8Array): string {
+  const len = bytes.byteLength;
+  const head = bytes[0] || 0;
+  const mid = bytes[Math.floor(len / 2)] || 0;
+  const tail = bytes[len - 1] || 0;
+  return `${len}-${head}-${mid}-${tail}`;
+}
+
 /**
- * Renders the imposed PDF sheets at high print resolution into a hidden iframe
- * with exact @page CSS dimensions matching the chosen paper size & orientation,
- * invokes the native OS Print Spooler (`window.print()`), and resolves ONLY
- * after the real `afterprint` lifecycle completes.
+ * Eagerly pre-renders imposed PDF sheets into crisp JPEG data URLs in the background
+ * so clicking "Print" calls window.print() synchronously inside the user tap gesture
+ * (crucial for iOS Safari, Android Chrome, and mobile PWAs).
  */
-export async function printPdfViaNativeSpooler(
+export async function preparePrintSheets(
   pdfBytes: Uint8Array,
   paperSize: PaperSizeKey,
-  isLandscape: boolean,
-  jobTitle: string
-): Promise<void> {
+  isLandscape: boolean
+): Promise<PreparedPrintJob> {
   const paper = PAPER_DIMENSIONS[paperSize];
   const widthMm = isLandscape ? paper.heightMm : paper.widthMm;
   const heightMm = isLandscape ? paper.widthMm : paper.heightMm;
+  const sig = `${computeBytesSignature(pdfBytes)}-${widthMm}x${heightMm}`;
+
+  const cached = preparedJobCache.get(sig);
+  if (cached) return cached;
 
   const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
   const pdfDoc = await loadingTask.promise;
   const pageDataUrls: string[] = [];
 
-  const renderScale = 2.5;
+  const renderScale = 1.8;
   for (let i = 1; i <= pdfDoc.numPages; i++) {
     const page = await pdfDoc.getPage(i);
     const vp = page.getViewport({ scale: renderScale });
@@ -37,127 +56,115 @@ export async function printPdfViaNativeSpooler(
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
-    pageDataUrls.push(canvas.toDataURL('image/png'));
+    pageDataUrls.push(canvas.toDataURL('image/jpeg', 0.92));
   }
 
-  const existingFrame = document.getElementById('print-amir-spooler-frame');
-  if (existingFrame) {
-    existingFrame.remove();
+  const job: PreparedPrintJob = {
+    signature: sig,
+    pageDataUrls,
+    widthMm,
+    heightMm,
+  };
+
+  if (preparedJobCache.size > 4) {
+    preparedJobCache.clear();
+  }
+  preparedJobCache.set(sig, job);
+  injectPrintStageDom(job);
+  return job;
+}
+
+function injectPrintStageDom(job: PreparedPrintJob): void {
+  let styleEl = document.getElementById('print-amir-page-style') as HTMLStyleElement | null;
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = 'print-amir-page-style';
+    document.head.appendChild(styleEl);
+  }
+  styleEl.textContent = `@page { size: ${job.widthMm}mm ${job.heightMm}mm; margin: 0mm; }`;
+
+  let stage = document.getElementById('print-amir-sheet-stage');
+  if (!stage) {
+    stage = document.createElement('div');
+    stage.id = 'print-amir-sheet-stage';
+    document.body.appendChild(stage);
   }
 
-  const iframe = document.createElement('iframe');
-  iframe.id = 'print-amir-spooler-frame';
-  iframe.style.position = 'fixed';
-  iframe.style.right = '0';
-  iframe.style.bottom = '0';
-  iframe.style.width = '0';
-  iframe.style.height = '0';
-  iframe.style.border = '0';
-  document.body.appendChild(iframe);
-
-  const frameWin = iframe.contentWindow;
-  const frameDoc = frameWin?.document;
-  if (!frameWin || !frameDoc) {
-    throw new Error('Could not initialize print spooler frame.');
+  if (stage.getAttribute('data-sig') === job.signature) {
+    return;
   }
 
-  const imagesHtml = pageDataUrls
-    .map(
-      (src) =>
-        `<div class="print-sheet"><img src="${src}" alt="Print Sheet" /></div>`
-    )
-    .join('');
+  stage.innerHTML = '';
+  for (const src of job.pageDataUrls) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'print-amir-sheet-page';
+    wrapper.style.width = `${job.widthMm}mm`;
+    wrapper.style.height = `${job.heightMm}mm`;
 
-  frameDoc.open();
-  frameDoc.write(`<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>${jobTitle}</title>
-    <style>
-      @page {
-        size: ${widthMm}mm ${heightMm}mm;
-        margin: 0mm;
-      }
-      * {
-        box-sizing: border-box;
-        margin: 0;
-        padding: 0;
-      }
-      html, body {
-        margin: 0;
-        padding: 0;
-        background: #ffffff;
-        -webkit-print-color-adjust: exact;
-        print-color-adjust: exact;
-      }
-      .print-sheet {
-        width: ${widthMm}mm;
-        height: ${heightMm}mm;
-        page-break-after: always;
-        break-after: page;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        overflow: hidden;
-      }
-      .print-sheet:last-child {
-        page-break-after: auto;
-        break-after: auto;
-      }
-      .print-sheet img {
-        width: 100%;
-        height: 100%;
-        object-fit: contain;
-        display: block;
-      }
-    </style>
-  </head>
-  <body>
-    ${imagesHtml}
-  </body>
-</html>`);
-  frameDoc.close();
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = 'Print Sheet';
+    wrapper.appendChild(img);
+    stage.appendChild(wrapper);
+  }
+  stage.setAttribute('data-sig', job.signature);
+}
 
-  await new Promise<void>((resolve) => {
-    const imgs = Array.from(frameDoc.querySelectorAll('img'));
-    if (imgs.length === 0) {
-      resolve();
-      return;
-    }
-    let loaded = 0;
-    const check = () => {
-      loaded++;
-      if (loaded >= imgs.length) resolve();
-    };
-    imgs.forEach((img) => {
-      if (img.complete) {
-        check();
-      } else {
-        img.onload = check;
-        img.onerror = check;
-      }
-    });
-  });
+/**
+ * Triggers native OS print dialog (`window.print()`) using the main-document
+ * `#print-amir-sheet-stage` container (works on iOS Safari, Android Chrome, Mobile PWA, and Desktop).
+ */
+export async function printPdfViaNativeSpooler(
+  pdfBytes: Uint8Array,
+  paperSize: PaperSizeKey,
+  isLandscape: boolean,
+  jobTitle: string
+): Promise<void> {
+  const paper = PAPER_DIMENSIONS[paperSize];
+  const widthMm = isLandscape ? paper.heightMm : paper.widthMm;
+  const heightMm = isLandscape ? paper.widthMm : paper.heightMm;
+  const sig = `${computeBytesSignature(pdfBytes)}-${widthMm}x${heightMm}`;
 
-  // Listen to real afterprint event to confirm OS print spooler completion
+  const stage = document.getElementById('print-amir-sheet-stage');
+  const stageReady = stage && stage.getAttribute('data-sig') === sig;
+
+  if (!stageReady) {
+    const cachedJob = preparedJobCache.get(sig);
+    const job = cachedJob || (await preparePrintSheets(pdfBytes, paperSize, isLandscape));
+    injectPrintStageDom(job);
+    // Ensure images decode before invoking print() if prepared on-demand
+    const imgs = Array.from(document.querySelectorAll('#print-amir-sheet-stage img')) as HTMLImageElement[];
+    await Promise.all(
+      imgs.map((img) =>
+        img.complete
+          ? Promise.resolve()
+          : new Promise<void>((res) => {
+              img.onload = () => res();
+              img.onerror = () => res();
+            })
+      )
+    );
+  }
+
+  const prevTitle = document.title;
+  document.title = jobTitle;
+
   await new Promise<void>((resolve) => {
     let settled = false;
-    const done = () => {
+    const finish = () => {
       if (settled) return;
       settled = true;
-      frameWin.removeEventListener('afterprint', done);
-      window.removeEventListener('afterprint', done);
+      window.removeEventListener('afterprint', finish);
+      document.title = prevTitle;
       resolve();
     };
-    frameWin.addEventListener('afterprint', done);
-    window.addEventListener('afterprint', done);
 
-    frameWin.focus();
-    frameWin.print();
+    window.addEventListener('afterprint', finish);
+    window.focus();
+    window.print();
 
-    // Fallback in case a browser executes print() synchronously without firing afterprint on iframe
-    setTimeout(done, 1200);
+    // Mobile Safari / Android fallback if afterprint does not fire automatically
+    setTimeout(finish, 900);
   });
 }
 
