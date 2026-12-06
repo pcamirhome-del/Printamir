@@ -6,6 +6,7 @@ import {
   PAPER_DIMENSIONS,
   PrintSettings,
 } from '../types/print';
+import { compressCanvasToWebpDataUrl } from './mediaCompressor';
 
 // Configure pdfjs-dist worker reliably for Vite dev & Vercel production builds
 try {
@@ -625,7 +626,7 @@ export async function generateImposedPdf(
 }
 
 /**
- * Generates a lightweight thumbnail Data URL of Sheet 1 for storing in IndexedDB print logs.
+ * Generates a lightweight WebP thumbnail Data URL (<= 100KB) of Sheet 1 for storing in IndexedDB print logs.
  */
 export async function renderFirstSheetThumbnail(pdfBytes: Uint8Array): Promise<string | undefined> {
   try {
@@ -640,7 +641,7 @@ export async function renderFirstSheetThumbnail(pdfBytes: Uint8Array): Promise<s
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
-    return canvas.toDataURL('image/jpeg', 0.72);
+    return compressCanvasToWebpDataUrl(canvas, 100 * 1024);
   } catch {
     return undefined;
   }

@@ -308,8 +308,11 @@ export const PrintLogsView: React.FC<PrintLogsViewProps> = ({
               {selectedLog.thumbnailDataUrl && (
                 <div className="sm:col-span-2 flex justify-center p-3 rounded-lg bg-[#0f172a] border border-slate-800">
                   <img
+                    key={selectedLog.id}
                     src={selectedLog.thumbnailDataUrl}
                     alt={selectedLog.fileName}
+                    loading="lazy"
+                    crossOrigin="anonymous"
                     referrerPolicy="no-referrer"
                     className="max-h-48 object-contain border border-slate-700 bg-white"
                   />

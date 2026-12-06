@@ -1,8 +1,12 @@
-const CACHE_NAME = 'print-amir-cache-v1';
+const CACHE_NAME = 'print-amir-cache-v2';
+const IMAGE_CACHE_NAME = 'print-amir-images-v2';
+const VALID_CACHES = [CACHE_NAME, IMAGE_CACHE_NAME];
+
 const APP_SHELL = [
   '/',
   '/index.html',
   '/manifest.json',
+  '/manifest.webmanifest',
   '/icon.svg',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
@@ -10,59 +14,111 @@ const APP_SHELL = [
   '/apple-touch-icon.png',
 ];
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(APP_SHELL).catch(() => {
-        // Ignore individual asset failure during dev mode
-      });
-    })
+function isProductionEnv() {
+  const host = self.location.hostname;
+  return (
+    host !== 'localhost' &&
+    host !== '127.0.0.1' &&
+    !host.startsWith('192.168.') &&
+    !host.startsWith('10.')
   );
-  self.skipWaiting();
-});
+}
 
-self.addEventListener('activate', (event) => {
+// registerType: 'autoUpdate' + skipWaiting: true
+self.addEventListener('install', (event) => {
+  self.skipWaiting();
+  if (!isProductionEnv()) return;
+
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys.map((key) => {
-          if (key !== CACHE_NAME) {
-            return caches.delete(key);
-          }
-          return Promise.resolve();
-        })
-      )
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.addAll(APP_SHELL).catch(() => {
+        // Ignore individual asset failure
+      })
     )
   );
-  self.clients.claim();
+});
+
+// clientsClaim: true + cleanupOutdatedCaches: true
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys.map((key) => {
+            if (!VALID_CACHES.includes(key)) {
+              return caches.delete(key);
+            }
+            return Promise.resolve();
+          })
+        )
+      )
+      .then(() => self.clients.claim())
+  );
 });
 
 self.addEventListener('fetch', (event) => {
+  // CRITICAL: Only enable Runtime Caching in Production mode
+  if (!isProductionEnv()) return;
+
   const { request } = event;
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Skip local print bridge calls
-  if (url.hostname === 'localhost' && url.port === '9191') return;
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+  // Never intercept local print bridge or LAN printer portals
+  if (url.hostname === 'localhost' || url.hostname === '127.0.0.1') return;
   if (/^192\.168\./.test(url.hostname) || /^10\./.test(url.hostname)) return;
 
+  // Skip Vite dev artifacts if ever present
+  if (
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/')
+  ) {
+    return;
+  }
+
+  // External images or static media: CacheFirst in production with strict statuses: [200]
+  const isImageRequest =
+    request.destination === 'image' ||
+    /\.(png|jpg|jpeg|webp|svg|ico)$/i.test(url.pathname) ||
+    url.hostname.includes('ibb.co');
+
+  if (isImageRequest) {
+    event.respondWith(
+      caches.open(IMAGE_CACHE_NAME).then((cache) =>
+        cache.match(request).then((cached) => {
+          if (cached) return cached;
+          return fetch(request)
+            .then((networkResponse) => {
+              // Strict statuses: [200] only — prevents "Cache.put() encountered a network error"
+              if (networkResponse && networkResponse.status === 200) {
+                const clone = networkResponse.clone();
+                cache.put(request, clone).catch(() => {});
+              }
+              return networkResponse;
+            })
+            .catch(() => cached || new Response('', { status: 504 }));
+        })
+      )
+    );
+    return;
+  }
+
+  // App shell, fonts, and immutable build assets: CacheFirst with strict statuses: [200]
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
-      const fetchPromise = fetch(request)
+      const networkFetch = fetch(request)
         .then((networkResponse) => {
-          if (
-            networkResponse &&
-            networkResponse.status === 200 &&
-            (networkResponse.type === 'basic' ||
-              url.hostname.includes('fonts.googleapis.com') ||
-              url.hostname.includes('fonts.gstatic.com') ||
-              url.hostname.includes('cdn.jsdelivr.net') ||
-              url.hostname.includes('cdnjs.cloudflare.com'))
-          ) {
+          // Strict statuses: [200] only (never status 0 opaque responses)
+          if (networkResponse && networkResponse.status === 200) {
             const responseClone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(request, responseClone);
-            });
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, responseClone))
+              .catch(() => {});
           }
           return networkResponse;
         })
@@ -74,7 +130,7 @@ self.addEventListener('fetch', (event) => {
           return new Response('Offline', { status: 503, statusText: 'Offline' });
         });
 
-      return cachedResponse || fetchPromise;
+      return cachedResponse || networkFetch;
     })
   );
 });

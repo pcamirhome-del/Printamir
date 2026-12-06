@@ -37,8 +37,9 @@ import {
   clearAllPrintLogs,
   deleteCustomPrinter,
   deletePrintLog,
-  getAllPrinters,
-  getAllPrintLogs,
+  enablePersistentLocalCache,
+  onPrintersSnapshot,
+  onPrintLogsSnapshot,
   saveCustomPrinter,
 } from './services/db';
 import {
@@ -47,6 +48,7 @@ import {
   detectFileType,
   inspectExcelSheets,
 } from './services/documentParser';
+import { compressImageFileToWebp } from './services/mediaCompressor';
 import {
   generateImposedPdf,
   renderFirstSheetThumbnail,
@@ -131,15 +133,26 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // Load persisted printers & print history from IndexedDB
+  // Real-time reactive subscriptions (onSnapshot pattern) with unsubscribe cleanup on unmount
   useEffect(() => {
-    getAllPrinters().then((list) => {
+    enablePersistentLocalCache();
+
+    const unsubscribePrinters = onPrintersSnapshot((list) => {
       setPrinters(list);
-      if (list.length > 0) {
-        setActivePrinter(list[0]);
-      }
+      setActivePrinter((prev) => {
+        const stillExists = list.find((p) => p.id === prev.id);
+        return stillExists || list[0] || BUILT_IN_PRINTERS[0];
+      });
     });
-    getAllPrintLogs().then(setLogs);
+
+    const unsubscribeLogs = onPrintLogsSnapshot((list) => {
+      setLogs(list);
+    });
+
+    return () => {
+      unsubscribePrinters();
+      unsubscribeLogs();
+    };
   }, []);
 
   // Auto-load the 4-Page Calibration Sample on initial launch so the live WYSIWYG engine is immediately interactive
@@ -293,21 +306,25 @@ export default function App() {
     if (!fileList || fileList.length === 0) return;
     const newItems: UploadedFileItem[] = [];
 
-    for (const file of Array.from(fileList)) {
-      const fileType = detectFileType(file);
+    for (const rawFile of Array.from(fileList)) {
+      const fileType = detectFileType(rawFile);
+      let processedFile = rawFile;
       let excelSheets: string[] | undefined;
       let selectedExcelSheet: string | undefined;
 
-      if (fileType === 'excel') {
-        excelSheets = await inspectExcelSheets(file);
+      if (fileType === 'image') {
+        // Client-side Canvas compression to WebP (<= 100KB) before processing
+        processedFile = await compressImageFileToWebp(rawFile, 100 * 1024);
+      } else if (fileType === 'excel') {
+        excelSheets = await inspectExcelSheets(rawFile);
         selectedExcelSheet = excelSheets[0];
       }
 
       newItems.push({
-        id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        file,
-        name: file.name,
-        size: file.size,
+        id: `${processedFile.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        file: processedFile,
+        name: processedFile.name,
+        size: processedFile.size,
         fileType,
         excelSheets,
         selectedExcelSheet,
@@ -369,9 +386,9 @@ export default function App() {
       thumbnailDataUrl,
     };
 
+    // 0ms Optimistic UI update before IndexedDB transaction finishes
+    setLogs((prev) => [entry, ...prev]);
     await addPrintLog(entry);
-    const updated = await getAllPrintLogs();
-    setLogs(updated);
   };
 
   const handleNativePrint = async (customBytes?: Uint8Array, labelSuffix = '') => {
@@ -596,17 +613,20 @@ export default function App() {
               handleSelectPrinter(p);
             }}
             onSaveCustomPrinter={async (newP) => {
+              // 0ms Optimistic UI update
+              setPrinters((prev) => [...prev.filter((p) => p.id !== newP.id), newP]);
               await saveCustomPrinter(newP);
-              const list = await getAllPrinters();
-              setPrinters(list);
             }}
             onDeleteCustomPrinter={async (id) => {
+              // 0ms Optimistic UI update
+              setPrinters((prev) => {
+                const next = prev.filter((p) => p.id !== id);
+                if (activePrinter.id === id && next.length > 0) {
+                  setActivePrinter(next[0]);
+                }
+                return next;
+              });
               await deleteCustomPrinter(id);
-              const list = await getAllPrinters();
-              setPrinters(list);
-              if (activePrinter.id === id && list.length > 0) {
-                setActivePrinter(list[0]);
-              }
             }}
           />
         ) : activeTab === 'logs' ? (
@@ -614,12 +634,14 @@ export default function App() {
             lang={lang}
             logs={logs}
             onDeleteLog={async (id) => {
+              // 0ms Optimistic UI update
+              setLogs((prev) => prev.filter((l) => l.id !== id));
               await deletePrintLog(id);
-              setLogs(await getAllPrintLogs());
             }}
             onClearAllLogs={async () => {
-              await clearAllPrintLogs();
+              // 0ms Optimistic UI update
               setLogs([]);
+              await clearAllPrintLogs();
             }}
           />
         ) : (
