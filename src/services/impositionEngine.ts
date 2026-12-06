@@ -1,5 +1,5 @@
 import { PDFDocument, rgb } from 'pdf-lib';
-import * as pdfjsLib from 'pdfjs-dist';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   ImposedOutputResult,
   NUpPages,
@@ -8,14 +8,14 @@ import {
 } from '../types/print';
 import { compressCanvasToWebpDataUrl } from './mediaCompressor';
 
-// Configure pdfjs-dist worker reliably for Vite dev & Vercel production builds
+// Configure pdfjs-dist legacy worker reliably for mobile browsers, Vite dev, and Vercel production builds
 try {
   pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/build/pdf.worker.min.mjs',
+    'pdfjs-dist/legacy/build/pdf.worker.min.mjs',
     import.meta.url
   ).toString();
 } catch {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version}/legacy/build/pdf.worker.min.mjs`;
 }
 
 export { pdfjsLib };

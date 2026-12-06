@@ -231,21 +231,25 @@ export default function App() {
     };
   }, []);
 
-  // Auto-load 4-Page Calibration Sample on startup
+  // Auto-load 4-Page Calibration Sample on startup (safely guarded for all mobile devices)
   useEffect(() => {
     let mounted = true;
-    createSample4PagePdfFile().then((sampleFile) => {
-      if (!mounted) return;
-      setUploadedFiles([
-        {
-          id: 'sample-4p',
-          file: sampleFile,
-          name: sampleFile.name,
-          size: sampleFile.size,
-          fileType: 'pdf',
-        },
-      ]);
-    });
+    createSample4PagePdfFile()
+      .then((sampleFile) => {
+        if (!mounted) return;
+        setUploadedFiles([
+          {
+            id: 'sample-4p',
+            file: sampleFile,
+            name: sampleFile.name,
+            size: sampleFile.size,
+            fileType: 'pdf',
+          },
+        ]);
+      })
+      .catch(() => {
+        // Leave queue empty if device cannot allocate sample canvas on startup
+      });
     return () => {
       mounted = false;
     };

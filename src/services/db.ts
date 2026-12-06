@@ -163,10 +163,16 @@ type LogsListener = (logs: PrintLogEntry[]) => void;
 const printersListeners = new Set<PrintersListener>();
 const logsListeners = new Set<LogsListener>();
 
-const broadcastChannel: BroadcastChannel | null =
-  typeof window !== 'undefined' && 'BroadcastChannel' in window
-    ? new BroadcastChannel(SYNC_CHANNEL_NAME)
-    : null;
+const broadcastChannel: BroadcastChannel | null = (() => {
+  try {
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      return new BroadcastChannel(SYNC_CHANNEL_NAME);
+    }
+  } catch {
+    // Restricted mobile WebView or private mode
+  }
+  return null;
+})();
 
 async function emitPrintersUpdate(broadcast = true): Promise<void> {
   const list = await getAllPrinters();

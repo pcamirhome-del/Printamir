@@ -1,10 +1,8 @@
-const CACHE_NAME = 'print-amir-cache-v2';
-const IMAGE_CACHE_NAME = 'print-amir-images-v2';
+const CACHE_NAME = 'print-amir-cache-v3';
+const IMAGE_CACHE_NAME = 'print-amir-images-v3';
 const VALID_CACHES = [CACHE_NAME, IMAGE_CACHE_NAME];
 
 const APP_SHELL = [
-  '/',
-  '/index.html',
   '/manifest.json',
   '/manifest.webmanifest',
   '/icon.svg',
@@ -58,7 +56,6 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // CRITICAL: Only enable Runtime Caching in Production mode
   if (!isProductionEnv()) return;
 
   const { request } = event;
@@ -71,12 +68,40 @@ self.addEventListener('fetch', (event) => {
   if (url.hostname === 'localhost' || url.hostname === '127.0.0.1') return;
   if (/^192\.168\./.test(url.hostname) || /^10\./.test(url.hostname)) return;
 
-  // Skip Vite dev artifacts if ever present
   if (
     url.pathname.startsWith('/@') ||
     url.pathname.startsWith('/src/') ||
     url.pathname.startsWith('/node_modules/')
   ) {
+    return;
+  }
+
+  // CRITICAL FOR MOBILE PWA & UPDATES:
+  // Navigation / index.html / manifest / sw MUST use NetworkFirst so mobile never loads stale HTML pointing to deleted JS chunks.
+  const isNavigationOrShell =
+    request.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname === '/index.html' ||
+    url.pathname === '/manifest.json' ||
+    url.pathname === '/manifest.webmanifest';
+
+  if (isNavigationOrShell) {
+    event.respondWith(
+      fetch(request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const clone = networkResponse.clone();
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, clone))
+              .catch(() => {});
+          }
+          return networkResponse;
+        })
+        .catch(() =>
+          caches.match(request).then((cached) => cached || caches.match('/index.html'))
+        )
+    );
     return;
   }
 
@@ -93,7 +118,6 @@ self.addEventListener('fetch', (event) => {
           if (cached) return cached;
           return fetch(request)
             .then((networkResponse) => {
-              // Strict statuses: [200] only — prevents "Cache.put() encountered a network error"
               if (networkResponse && networkResponse.status === 200) {
                 const clone = networkResponse.clone();
                 cache.put(request, clone).catch(() => {});
@@ -107,12 +131,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // App shell, fonts, and immutable build assets: CacheFirst with strict statuses: [200]
+  // Hashed immutable JS/CSS/MJS/WOFF2 build assets: CacheFirst with strict statuses: [200]
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
-      const networkFetch = fetch(request)
+      if (cachedResponse) return cachedResponse;
+      return fetch(request)
         .then((networkResponse) => {
-          // Strict statuses: [200] only (never status 0 opaque responses)
           if (networkResponse && networkResponse.status === 200) {
             const responseClone = networkResponse.clone();
             caches
@@ -122,15 +146,7 @@ self.addEventListener('fetch', (event) => {
           }
           return networkResponse;
         })
-        .catch(() => {
-          if (cachedResponse) return cachedResponse;
-          if (request.mode === 'navigate') {
-            return caches.match('/index.html');
-          }
-          return new Response('Offline', { status: 503, statusText: 'Offline' });
-        });
-
-      return cachedResponse || networkFetch;
+        .catch(() => new Response('Offline', { status: 503, statusText: 'Offline' }));
     })
   );
 });

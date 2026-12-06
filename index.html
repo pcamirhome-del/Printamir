@@ -23,6 +23,18 @@
   </head>
   <body class="bg-[#f8fafc] text-slate-900 dark:bg-[#0b1120] dark:text-slate-100 antialiased transition-colors duration-150 selection:bg-emerald-500/30">
     <div id="root"></div>
+    <script>
+      if (typeof Promise !== 'undefined' && !Promise.withResolvers) {
+        Promise.withResolvers = function () {
+          var res, rej;
+          var promise = new Promise(function (resolve, reject) { res = resolve; rej = reject; });
+          return { promise: promise, resolve: res, reject: rej };
+        };
+      }
+      if (typeof URL !== 'undefined' && !URL.parse) {
+        URL.parse = function (u, b) { try { return b !== undefined ? new URL(u, b) : new URL(u); } catch (e) { return null; } };
+      }
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
